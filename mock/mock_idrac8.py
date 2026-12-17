@@ -29,6 +29,8 @@ async def handle(reader, writer):
             try:
                 if inflight > 2:
                     status, out, extra = 503, b'{"error":"busy"}', {}
+                elif path.endswith("System.Embedded.1/Attributes"):
+                    status, out, extra = 404, b'{"error":{"@Message.ExtendedInfo":[{"Message":"The resource at the URI Attributes was not found."}]}}', {}
                 elif path == "/redfish/v1":
                     status, out, extra = 200, json.dumps({"@odata.id": "/redfish/v1", "Id": "RootService",
                                                           "Name": "Root Service", "RedfishVersion": "1.0.0"}).encode(), {}

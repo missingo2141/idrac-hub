@@ -323,6 +323,18 @@ async def do_action(row, action: str, p: dict):
         if action == "pcie_cooling":
             return await ipmi.pcie_cooling_response(host, user, pw, bool(p.get("enabled")))
         if action == "thermal":
+            if p.get("via") == "racadm":
+                outs = []
+                for k, v in p["attributes"].items():
+                    name = k.split(".")[-1]
+                    if not name.replace("_", "").isalnum():
+                        raise HTTPException(400, f"Bad attribute name {k}")
+                    out = await ssh.run(host, row["ssh_port"], user, pw,
+                                        f"racadm set System.ThermalSettings.{name} {shlex.quote(str(v))}")
+                    outs.append(f"{name}: {out.strip()}")
+                    if "ERROR" in out.upper():
+                        raise HTTPException(400, "\n".join(outs))
+                return "Applied via racadm:\n" + "\n".join(outs)
             await c.set_attributes(p["attributes"], "System.Embedded.1"); return "Thermal settings applied"
         if action == "ipmi":
             return await ipmi.run(host, user, pw, p["args"])
@@ -414,14 +426,50 @@ async def logs(sid: int, kind: str = "sel"):
 _registry_cache: dict[int, dict] = {}
 
 
+def parse_racadm_group(text):
+    """'racadm get System.ThermalSettings' -> ({attr: value}, {attr: readonly})"""
+    cur, ro = {}, {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("[") or "=" not in line:
+            continue
+        readonly = line.startswith("#")
+        k, v = line.lstrip("#").split("=", 1)
+        k, v = k.strip(), v.strip()
+        if not k or " " in k:
+            continue
+        key = f"ThermalSettings.1.{k}"
+        cur[key] = int(v) if v.isdigit() else v
+        ro[key] = readonly
+    return cur, ro
+
+
+RACADM_THERMAL_HELP = {
+    "ThermalSettings.1.FanSpeedOffset": "Extra fan speed on top of Dell's algorithm. e.g. Off, Low, Medium, High, Max",
+    "ThermalSettings.1.MinimumFanSpeed": "Minimum fan speed in % (255 = Dell default / off)",
+    "ThermalSettings.1.ThermalProfile": "e.g. Default Thermal Profile Settings, Maximum Performance, Minimum Power",
+    "ThermalSettings.1.ThirdPartyPCIFanResponse": "Enabled / Disabled - extra cooling for non-Dell PCIe cards",
+}
+
+
 @app.get("/api/servers/{sid}/thermal", dependencies=[Depends(require_auth)])
 async def thermal_settings(sid: int):
-    """Current iDRAC9 ThermalSettings.* attributes, with allowed values from the attribute registry."""
-    c = await poller.client_for(get_row(sid))
+    """Thermal settings: iDRAC9 via Redfish attributes; iDRAC7/8 via racadm over SSH."""
+    row = get_row(sid)
+    c = await poller.client_for(row)
     try:
         attrs = await c.attributes("System.Embedded.1")
-    except RedfishError as e:
-        raise HTTPException(400, f"Thermal attributes not available (iDRAC9 needed): {e}")
+    except RedfishError as e_rf:
+        host, user, pw = poller.creds(row)
+        try:
+            out = await ssh.run(host, row["ssh_port"], user, pw, "racadm get System.ThermalSettings")
+        except ssh.SSHError as e_ssh:
+            raise HTTPException(400, f"Thermal settings not available. Redfish: {e_rf}. racadm/SSH: {e_ssh}")
+        cur, ro = parse_racadm_group(out)
+        if not cur:
+            raise HTTPException(400, f"racadm didn't return thermal settings: {out[:300]}")
+        meta = {k: {"label": k.split(".")[-1], "readonly": ro.get(k), "help": RACADM_THERMAL_HELP.get(k)} for k in cur}
+        return {"current": cur, "meta": meta, "via": "racadm"}
     cur = {k: v for k, v in attrs.items() if k.startswith("ThermalSettings.")}
     meta = _registry_cache.get(sid)
     if meta is None:
@@ -442,7 +490,7 @@ async def thermal_settings(sid: int):
         except Exception:
             pass
         _registry_cache[sid] = meta
-    return {"current": cur, "meta": meta}
+    return {"current": cur, "meta": meta, "via": "redfish"}
 
 
 @app.get("/api/servers/{sid}/attributes", dependencies=[Depends(require_auth)])

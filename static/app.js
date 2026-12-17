@@ -405,8 +405,8 @@ async function tabFans(T, id, s, st, x) {
         <div class="grow"><label>Minimum %</label><input type="number" id="minp" value="${pol.min_pct ?? 5}"></div></div>
       <div style="margin-top:12px"><button class="primary" id="savepol">Save policy</button></div>
     </div>
-    <div class="panel"><h2>iDRAC9 thermal settings (Redfish)</h2>
-      <p class="muted">The supported way to quieten iDRAC9 3.34+: minimum fan speed, fan offset and thermal profile.</p>
+    <div class="panel"><h2>Thermal settings <span class="badge" id="thvia"></span></h2>
+      <p class="muted">Dell's supported fan tuning: minimum fan speed, fan speed offset and thermal profile. Works on iDRAC9 (via Redfish) and iDRAC7/8 (via racadm over SSH). Use these instead of manual speeds on iDRAC9 3.34+.</p>
       <div id="therm" class="muted">Loading…</div></div>
   </div>`;
   $("#pct").oninput = e => $("#pctv").textContent = e.target.value + "%";
@@ -429,17 +429,18 @@ async function tabFans(T, id, s, st, x) {
   try {
     const th = await api("GET", `/api/servers/${id}/thermal`);
     const keys = Object.keys(th.current);
+    $("#thvia").textContent = th.via === "racadm" ? "via racadm" : "via Redfish";
     $("#therm").innerHTML = keys.length ? keys.map(k => { const m = th.meta[k] || {}, v = th.current[k];
       const ro = m.readonly ? "disabled" : "";
       const input = m.values?.length ? `<select data-k="${esc(k)}" ${ro}>${m.values.map(o => `<option ${o == v ? "selected" : ""}>${esc(o)}</option>`).join("")}</select>`
         : `<input data-k="${esc(k)}" value="${esc(v)}" ${ro} ${typeof v === "number" ? `type="number" min="${m.min ?? ""}" max="${m.max ?? ""}"` : ""}>`;
-      return `<label title="${esc(m.help || "")}">${esc(m.label || k.replace("ThermalSettings.1.", ""))}${m.min != null ? ` <span class="muted">(${m.min}–${m.max})</span>` : ""}</label>${input}`; }).join("") +
+      return `<label title="${esc(m.help || "")}">${esc(m.label || k.replace("ThermalSettings.1.", ""))}${m.min != null ? ` <span class="muted">(${m.min}–${m.max})</span>` : ""}${m.readonly ? ` <span class="muted">(read-only)</span>` : ""}</label>${input}${th.via === "racadm" && m.help ? `<div class="muted" style="font-size:11px;margin-top:3px">${esc(m.help)}</div>` : ""}`; }).join("") +
       `<div style="margin-top:12px"><button class="primary" id="savetherm">Apply thermal settings</button></div>` : "No ThermalSettings attributes on this iDRAC.";
     if (keys.length) $("#savetherm").onclick = () => {
       const attrs = {}; $("#therm").querySelectorAll("[data-k]").forEach(el => { if (el.disabled) return; const k = el.dataset.k, orig = th.current[k];
         const val = typeof orig === "number" ? +el.value : el.value; if (val != orig) attrs[k] = val; });
       if (!Object.keys(attrs).length) return toast("Nothing changed");
-      act(id, "thermal", {attributes: attrs});
+      act(id, "thermal", {attributes: attrs, via: th.via});
     };
   } catch (e) { $("#therm").innerHTML = `<span class="muted">${esc(e.message)}</span>`; }
 }
