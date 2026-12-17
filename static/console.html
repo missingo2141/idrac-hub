@@ -48,11 +48,19 @@ const hide = () => $("#overlay").style.display = "none";
 const status = t => $("#status").textContent = t;
 
 async function prepare(repair) {
-  show(`<h2>Getting the console ready…</h2><p class="muted" id="steps">${repair ? "Resetting the iDRAC's VNC settings" : "Checking the iDRAC"}…</p>`);
-  const r = await fetch(`/api/servers/${id}/console/prepare`, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({repair})});
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) return {ok: false, message: j.detail || r.statusText};
-  return j;
+  show(`<h2>Getting the console ready…</h2><p class="muted">${repair ? "Resetting the iDRAC's VNC settings" : "Checking the licence and VNC server"}… <span id="elapsed">0s</span></p>
+    <p class="muted" style="font-size:12px">Older iDRACs (iDRAC7/8) answer slowly over SSH - this can take up to a minute.</p>`);
+  const t0 = Date.now();
+  const tick = setInterval(() => { const e = $("#elapsed"); if (e) e.textContent = Math.round((Date.now() - t0) / 1000) + "s"; }, 1000);
+  const ctl = new AbortController(); const kill = setTimeout(() => ctl.abort(), 180000);
+  try {
+    const r = await fetch(`/api/servers/${id}/console/prepare`, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({repair}), signal: ctl.signal});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) return {ok: false, message: j.detail || r.statusText};
+    return j;
+  } catch (e) {
+    return {ok: false, message: e.name === "AbortError" ? "No answer from the Hub after 3 minutes." : "Lost contact with the Hub: " + e.message};
+  } finally { clearInterval(tick); clearTimeout(kill); }
 }
 
 async function start(repair = false) {

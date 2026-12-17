@@ -366,7 +366,7 @@ async def collect(row, sections=None):
     async def work():
         cmds = COMMANDS if not sections else {k: COMMANDS[k] for k in sections}
         out = await ssh.run_many(row["host"], row["ssh_port"], row["username"], decrypt(row["password_enc"]),
-                                 cmds.values(), timeout=240)
+                                 cmds.values(), timeout=180, background=True)
         raw = {k: out.get(c, "") for k, c in cmds.items()}
         if all(v.startswith("ERROR: ") for v in raw.values()):
             raise ssh.SSHError(next(iter(raw.values()))[7:])

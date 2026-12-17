@@ -637,6 +637,15 @@ class PrepareIn(BaseModel):
 
 @app.post("/api/servers/{sid}/console/prepare", dependencies=[Depends(require_auth)])
 async def console_prepare(sid: int, body: PrepareIn):
+    try:
+        return await asyncio.wait_for(_console_prepare(sid, body), 150)
+    except asyncio.TimeoutError:
+        return {"ok": False, "reason": "timeout", "steps": [],
+                "message": "The iDRAC took too long to answer (over 2½ minutes). Older iDRACs can be very slow right "
+                           "after a reset or while busy - wait a minute and try again, or use Check console."}
+
+
+async def _console_prepare(sid: int, body: PrepareIn):
     """Get everything ready for the embedded console; fixes what it can and explains what it can't."""
     row = get_row(sid)
     steps = []
@@ -645,7 +654,7 @@ async def console_prepare(sid: int, body: PrepareIn):
     if not lic.get("level"):
         try:
             host, user, pw = poller.creds(row)
-            txt = await ssh.run(host, row["ssh_port"], user, pw, "racadm license view", timeout=30)
+            txt = await ssh.run(host, row["ssh_port"], user, pw, "racadm license view", timeout=25)
             lic = inventory.normalise({"license": txt})["license"]
         except Exception:
             lic = {}
@@ -683,6 +692,13 @@ async def console_prepare(sid: int, body: PrepareIn):
 
 @app.post("/api/servers/{sid}/console/check", dependencies=[Depends(require_auth)])
 async def console_check(sid: int):
+    try:
+        return await asyncio.wait_for(_console_check(sid), 170)
+    except asyncio.TimeoutError:
+        return {"report": [{"step": "Check", "ok": False, "detail": "timed out after 170 s - the iDRAC isn't answering SSH/VNC in time"}]}
+
+
+async def _console_check(sid: int):
     """Step-by-step report of everything the console and preview depend on."""
     row = get_row(sid)
     host, user, pw = poller.creds(row)
@@ -721,10 +737,12 @@ async def console_check(sid: int):
         pr["detail"] + (f" · {pr.get('version')} · security: {', '.join(pr.get('security') or [])}" if pr.get("version") else "")
         + ("" if row["vnc_password_enc"] else " · the Hub hasn't set a VNC password yet (Open console does that)"))
     try:
-        await screenshot(sid)
+        await asyncio.wait_for(screenshot(sid), 45)
         add("Screen preview", True, "working")
     except HTTPException as e:
         add("Screen preview", False, e.detail)
+    except asyncio.TimeoutError:
+        add("Screen preview", False, "timed out")
     return {"report": rep, "host": row["host"], "name": row["name"]}
 
 

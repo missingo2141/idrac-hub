@@ -79,15 +79,22 @@ def _run_many_sync(host, port, user, password, commands, timeout):
 
 
 async def run(host, port, user, password, command, timeout=60):
-    async with _lock(host):
-        r = await asyncio.to_thread(_run_many_sync, host, port, user, password, [command], timeout)
+    # Ad-hoc commands (console setup, racadm tab, thermal) don't queue behind a background inventory
+    # read - iDRACs allow a couple of SSH sessions, and the inventory only ever uses one.
+    r = await asyncio.wait_for(asyncio.to_thread(_run_many_sync, host, port, user, password, [command], timeout),
+                               timeout + 40)
     v = r[command]
     if v.startswith("ERROR: ") and "timed out" in v.lower():
         raise SSHError(v[7:])
     return v
 
 
-async def run_many(host, port, user, password, commands, timeout=180):
-    """Several commands over one SSH login (iDRAC logins are slow). Returns {command: output}."""
-    async with _lock(host):
-        return await asyncio.to_thread(_run_many_sync, host, port, user, password, list(commands), timeout)
+async def run_many(host, port, user, password, commands, timeout=180, background=False):
+    """Several commands over one SSH login (iDRAC logins are slow). Returns {command: output}.
+    background=True (inventory) queues per iDRAC so we never use more than one SSH session for it."""
+    commands = list(commands)
+    job = asyncio.to_thread(_run_many_sync, host, port, user, password, commands, timeout)
+    if background:
+        async with _lock(host):
+            return await job
+    return await asyncio.wait_for(job, timeout * len(commands) + 40)
