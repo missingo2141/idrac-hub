@@ -1,0 +1,49 @@
+--------------------------------------------------------------------------------
+ComponentType = FRMW
+ElementName = Integrated Dell Remote Access Controller
+FQDD = iDRAC.Embedded.1-1
+InstallationDate = 2016-03-14T10:22:10Z
+Current Version = 2.30.30.30
+--------------------------------------------------------------------------------
+ComponentType = FRMW
+ElementName = Integrated Dell Remote Access Controller
+FQDD = iDRAC.Embedded.1-1
+InstallationDate = NA
+Rollback Version = 2.21.21.21
+--------------------------------------------------------------------------------
+ComponentType = BIOS
+ElementName = BIOS
+FQDD = BIOS.Setup.1-1
+InstallationDate = 2016-03-14T10:40:00Z
+Current Version = 2.1.7
+--------------------------------------------------------------------------------
+ComponentType = FRMW
+ElementName = PERC H730 Mini
+FQDD = RAID.Integrated.1-1
+InstallationDate = 2016-03-14T10:50:00Z
+Current Version = 25.3.0.0016
+--------------------------------------------------------------------------------
+ComponentType = FRMW
+ElementName = Intel(R) Ethernet 10G X540-AT2 - 24:6E:96:00:11:20
+FQDD = NIC.Integrated.1-1-1
+InstallationDate = 2016-03-14T10:55:00Z
+Current Version = 16.5.20
+--------------------------------------------------------------------------------
+ComponentType = FRMW
+ElementName = Power Supply.Slot.1
+FQDD = PSU.Slot.1
+InstallationDate = 2016-03-14T10:55:00Z
+Current Version = 00.1C.53
+--------------------------------------------------------------------------------
+ComponentType = FRMW
+ElementName = Disk 0 in Backplane 1 of Integrated RAID Controller 1
+FQDD = Disk.Bay.0:Enclosure.Internal.0-1:RAID.Integrated.1-1
+InstallationDate = 2016-03-14T10:55:00Z
+Current Version = TT31
+--------------------------------------------------------------------------------
+ComponentType = APAC
+ElementName = Dell OS Driver Pack
+FQDD = DriverPack.Embedded.1:LC.Embedded.1
+InstallationDate = 2016-03-14T10:55:00Z
+Current Version = 15.12.05
+--------------------------------------------------------------------------------

@@ -1,0 +1,13 @@
+iDRAC.Embedded.1
+Status               = OK
+Device               = iDRAC.Embedded.1
+Device Description   = iDRAC
+Unique Identifier    = 26P1TF2
+  License #1
+    Status           = OK
+    Transferable     = No
+    License Type     = Perpetual
+    Entitlement ID   = Lic-26P1TF2-ENT
+    License Bound    = 26P1TF2
+    Expiration       = Not Applicable
+    License Description = iDRAC8 Enterprise License

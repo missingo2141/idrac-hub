@@ -1,0 +1,5 @@
+Battery.Integrated.1:RAID.Integrated.1-1
+   Status                           = Ok
+   Name                             = Battery
+   RollupStatus                     = Ok
+   State                            = Ready

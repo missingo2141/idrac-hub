@@ -1,0 +1,9 @@
+RAID.Integrated.1-1
+   Status                           = Ok
+   DeviceDescription                = Integrated RAID Controller 1
+   RollupStatus                     = Critical
+   Name                             = PERC H730 Mini
+   FirmwareVersion                  = 25.3.0.0016
+   CacheMemorySize                  = 1024 MB
+   PatrolReadState                  = Stopped
+   CurrentControllerMode            = RAID

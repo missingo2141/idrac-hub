@@ -29,6 +29,25 @@ async def handle(reader, writer):
             try:
                 if inflight > 2:
                     status, out, extra = 503, b'{"error":"busy"}', {}
+                elif path == "/data/login" and method == "POST":
+                    ok = b"password=calvin" in body
+                    xml = ("<?xml version='1.0' encoding='UTF-8'?><root><status>ok</status><authResult>0</authResult>"
+                           "<forwardUrl>index.html?ST1=aaa111,ST2=bbb222</forwardUrl></root>") if ok else \
+                          "<?xml version='1.0' encoding='UTF-8'?><root><status>ok</status><authResult>1</authResult></root>"
+                    status, out, extra = 200, xml.encode(), ({"Set-Cookie": "-http-session-=s3ss10n; path=/; secure; HttpOnly"} if ok else {})
+                elif path.startswith("/data?get=consolepreview") or path.startswith("/capconsole/") or path == "/data/logout":
+                    authed = "-http-session-=s3ss10n" in hdrs.get("cookie", "") and hdrs.get("st2") == "bbb222"
+                    if path == "/data/logout":
+                        status, out, extra = 200, b"<root><status>ok</status></root>", {}
+                    elif not authed:
+                        status, out, extra = 401, b"<root><authResult>1</authResult></root>", {}
+                    elif path.startswith("/data"):
+                        status, out, extra = 200, b"<root><status>ok</status></root>", {}
+                    else:
+                        import base64, sys as _s
+                        _s.path.insert(0, "/home/claude/idrac-hub")
+                        from mock.mock_idrac import _png
+                        status, out, extra = 200, _png(), {}
                 elif path.endswith("System.Embedded.1/Attributes"):
                     status, out, extra = 404, b'{"error":{"@Message.ExtendedInfo":[{"Message":"The resource at the URI Attributes was not found."}]}}', {}
                 elif path == "/redfish/v1":
@@ -39,11 +58,14 @@ async def handle(reader, writer):
                     r = await client.request(method, f"https://{BACKEND}{path}", content=body, headers=fw)
                     status, out = r.status_code, r.content
                     extra = {k: v for k, v in r.headers.items() if k.lower() in ("x-auth-token", "location")}
+                if path.startswith("/redfish/v1/Managers/iDRAC.Embedded.1/Attributes") or "ExportServerScreenShot" in path or "GetKVMSession" in path:
+                    status, out, extra = 404, b'{"error":{"@Message.ExtendedInfo":[{"Message":"not supported on iDRAC8 2.30"}]}}', {}
                 await asyncio.sleep(0.05)
             finally:
                 inflight -= 1
             short = 2 if path.endswith("/Sessions") and method == "POST" else 0  # the iDRAC8 bug
-            resp = f"HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {len(out) - short}\r\n"
+            ctype = "image/png" if out[:4] == b"\x89PNG" else "text/xml" if out[:1] == b"<" else "application/json"
+            resp = f"HTTP/1.1 {status} X\r\nContent-Type: {ctype}\r\nContent-Length: {len(out) - short}\r\n"
             resp += "".join(f"{k}: {v}\r\n" for k, v in extra.items()) + "\r\n"
             writer.write(resp.encode() + out)
             await writer.drain()

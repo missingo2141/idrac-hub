@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, discovery, ipmi, net, poller, ssh, updates
+from . import db, discovery, firmware, inventory, ipmi, legacyweb, net, poller, ssh, updates
 from .crypto import decrypt, encrypt, hash_password, verify_password
 from .redfish import RedfishClient, RedfishError
 
@@ -251,6 +251,7 @@ async def delete_server(sid: int):
         except Exception:
             pass
     db.execute("DELETE FROM servers WHERE id=?", (sid,))
+    db.execute("DELETE FROM settings WHERE key IN (?,?)", (f"inv:{sid}", f"fw:{sid}"))
     await poller.drop_client(sid)
     db.audit(sid, "delete", row["host"])
     return {"ok": True}
@@ -270,6 +271,8 @@ def dashboard():
             "service_tag": d.get("service_tag"), "watts": (d.get("power") or {}).get("watts"),
             "fans": d.get("fans", []), "idrac_fw": d.get("idrac_fw"),
             "fan_policy_state": s.get("fan_policy_state"),
+            "raid": (inventory.cached(r["id"]) or {}).get("raid_summary"),
+            "updates": (json.loads(db.get_setting(f"fw:{r['id']}") or "null") or {}).get("updates"),
             "spark": [h["cpu"] for h in list(poller.history.get(r["id"], []))[-40:]],
         })
     return {"servers": out, "poll_interval": int(db.get_setting("poll_interval", "30"))}
@@ -526,12 +529,21 @@ async def set_fan_policy(sid: int, body: FanPolicyIn):
 # ---------------------------------------------------------------- screen
 @app.get("/api/servers/{sid}/screenshot", dependencies=[Depends(require_auth)])
 async def screenshot(sid: int):
-    c = await poller.client_for(get_row(sid))
+    """Screen preview: iDRAC9 via Redfish, iDRAC7/8 via the web UI's console preview."""
+    row = get_row(sid)
+    c = await poller.client_for(row)
+    errors = []
     try:
-        b64 = await c.screenshot_b64()
-    except RedfishError as e:
-        raise HTTPException(400, str(e))
-    data = base64.b64decode(b64)
+        data = base64.b64decode(await c.screenshot_b64())
+    except Exception as e:
+        errors.append(f"Redfish: {e}")
+        host, user, pw = poller.creds(row)
+        try:
+            data = await legacyweb.screenshot(sid, host, row["port"], user, pw)
+        except legacyweb.LegacyError as e2:
+            raise HTTPException(400, f"No preview: {e2}")
+        except Exception as e2:
+            raise HTTPException(400, f"No preview ({'; '.join(errors)}; web: {net.describe(e2)})")
     mt = "image/png" if data[:4] == b"\x89PNG" else "image/jpeg"
     return Response(data, media_type=mt, headers={"Cache-Control": "no-store"})
 
@@ -548,36 +560,99 @@ async def kvm_url(sid: int):
         return {"url": f"{c.base}/console", "auto_login": False, "error": str(e)}
 
 
-@app.post("/api/servers/{sid}/vnc/enable", dependencies=[Depends(require_auth)])
-async def vnc_enable(sid: int):
-    """Turn on the iDRAC's built-in VNC server (Enterprise/Datacenter licence) so the hub can embed the screen."""
-    row = get_row(sid)
-    vpw = secrets.token_urlsafe(8)[:8]  # VNC passwords are max 8 chars
+async def enable_vnc(row):
+    """Turn on the iDRAC's built-in VNC server with a fresh password (Redfish on iDRAC9, racadm otherwise)."""
+    sid = row["id"]
+    vpw = "".join(secrets.choice("abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(8))
     c = await poller.client_for(row)
     attrs = {"VNCServer.1.Enable": "Enabled", "VNCServer.1.Password": vpw,
              "VNCServer.1.Port": row["vnc_port"], "VNCServer.1.SSLEncryptionBitLength": "Disabled",
-             "VNCServer.1.Timeout": 3600}
+             "VNCServer.1.Timeout": 10800}
     how = "Redfish"
     try:
         await c.set_attributes(attrs, "iDRAC.Embedded.1")
     except RedfishError as e1:
         host, user, pw = poller.creds(row)
+        cmds = ["racadm set iDRAC.VNCServer.Enable 1",
+                f"racadm set iDRAC.VNCServer.Password {vpw}",
+                f"racadm set iDRAC.VNCServer.Port {int(row['vnc_port'])}",
+                "racadm set iDRAC.VNCServer.SSLEncryptionBitLength 0",
+                "racadm set iDRAC.VNCServer.Timeout 10800"]
         try:
-            for cmd in ("racadm set iDRAC.VNCServer.Enable 1",
-                        f"racadm set iDRAC.VNCServer.Password {shlex.quote(vpw)}",
-                        f"racadm set iDRAC.VNCServer.Port {int(row['vnc_port'])}",
-                        "racadm set iDRAC.VNCServer.SSLEncryptionBitLength 0",
-                        "racadm set iDRAC.VNCServer.Timeout 3600"):
-                out = await ssh.run(host, row["ssh_port"], user, pw, cmd)
-                if "ERROR" in out.upper() and "SSLEncryption" not in cmd:
-                    raise ssh.SSHError(out)
-            how = "racadm"
+            out = await ssh.run_many(host, row["ssh_port"], user, pw, cmds, timeout=60)
         except ssh.SSHError as e2:
-            raise HTTPException(400, f"Could not enable VNC. Redfish: {e1}. racadm: {e2}. "
-                                     "(VNC server needs an Enterprise or Datacenter licence.)")
+            raise HTTPException(400, f"Couldn't turn on the iDRAC's VNC server. Redfish: {e1}. racadm/SSH: {e2}")
+        bad = [f"{c_}: {o}" for c_, o in out.items() if "ERROR" in o.upper() and "SSLEncryption" not in c_
+               and "Timeout" not in c_]
+        if bad:
+            msg = "\n".join(bad)
+            if "licen" in msg.lower() or "LIC" in msg:
+                raise HTTPException(400, "The iDRAC refused to turn on VNC because of its licence. "
+                                         "The virtual console needs an iDRAC Enterprise (or Datacenter) licence.")
+            raise HTTPException(400, f"The iDRAC refused the VNC settings:\n{msg}")
+        how = "racadm"
     db.execute("UPDATE servers SET vnc_password_enc=? WHERE id=?", (encrypt(vpw), sid))
     db.audit(sid, "vnc_enable", how)
-    return {"ok": True, "via": how}
+    return how
+
+
+async def vnc_banner(host, port, timeout=4):
+    """True if something on host:port speaks VNC (sends 'RFB xxx.yyy')."""
+    try:
+        r, w = await asyncio.wait_for(asyncio.open_connection(host, port), timeout)
+        try:
+            data = await asyncio.wait_for(r.read(12), timeout)
+        finally:
+            w.close()
+        return data.startswith(b"RFB ")
+    except Exception:
+        return False
+
+
+@app.post("/api/servers/{sid}/vnc/enable", dependencies=[Depends(require_auth)])
+async def vnc_enable(sid: int):
+    return {"ok": True, "via": await enable_vnc(get_row(sid))}
+
+
+class PrepareIn(BaseModel):
+    repair: bool = False
+
+
+@app.post("/api/servers/{sid}/console/prepare", dependencies=[Depends(require_auth)])
+async def console_prepare(sid: int, body: PrepareIn):
+    """Get everything ready for the embedded console; fixes what it can and explains what it can't."""
+    row = get_row(sid)
+    steps = []
+    inv = inventory.cached(sid) or {}
+    lic = inv.get("license") or {}
+    if not lic.get("level"):
+        try:
+            host, user, pw = poller.creds(row)
+            txt = await ssh.run(host, row["ssh_port"], user, pw, "racadm license view", timeout=30)
+            lic = inventory.normalise({"license": txt})["license"]
+        except Exception:
+            lic = {}
+    if lic.get("level"):
+        steps.append(f"Licence: {lic.get('name')}")
+        if lic.get("console") is False:
+            return {"ok": False, "reason": "license", "license": lic, "steps": steps,
+                    "message": f"This iDRAC has an {lic.get('level')} licence. Dell only allows the remote console "
+                               "(and its VNC server) with an Enterprise or Datacenter licence on rack/tower servers. "
+                               "You can install a 30-day trial licence from Dell, or upgrade the licence."}
+    if row["vnc_password_enc"] and not body.repair and await vnc_banner(row["host"], row["vnc_port"]):
+        steps.append(f"VNC answering on port {row['vnc_port']}")
+        return {"ok": True, "steps": steps, "license": lic}
+    steps.append("Setting up the iDRAC's VNC server…")
+    how = await enable_vnc(get_row(sid))
+    steps.append(f"VNC enabled via {how}")
+    for _ in range(10):
+        if await vnc_banner(row["host"], row["vnc_port"]):
+            steps.append(f"VNC answering on port {row['vnc_port']}")
+            return {"ok": True, "steps": steps, "license": lic}
+        await asyncio.sleep(1.5)
+    return {"ok": False, "reason": "port", "steps": steps, "license": lic,
+            "message": f"VNC was enabled but nothing answers on {row['host']}:{row['vnc_port']}. Check that no "
+                       "firewall blocks that port between this server and the iDRAC, then try Repair."}
 
 
 @app.get("/api/servers/{sid}/vnc", dependencies=[Depends(require_auth)])
@@ -585,6 +660,75 @@ def vnc_info(sid: int):
     row = get_row(sid)
     return {"port": row["vnc_port"], "password": decrypt(row["vnc_password_enc"]) if row["vnc_password_enc"] else None,
             "novnc": os.path.isdir(NOVNC)}
+
+
+# ---------------------------------------------------------------- inventory / firmware
+@app.get("/api/servers/{sid}/inventory", dependencies=[Depends(require_auth)])
+async def get_inventory(sid: int, refresh: bool = False):
+    row = get_row(sid)
+    inv = inventory.cached(sid)
+    if refresh or not inv:
+        try:
+            inv = await inventory.collect(row)
+        except ssh.SSHError as e:
+            if inv:
+                inv = dict(inv, refresh_error=str(e))
+            else:
+                raise HTTPException(400, f"Couldn't read the inventory over SSH: {e}. The hardware, RAID and "
+                                         "firmware views use racadm over SSH - make sure SSH is enabled on the iDRAC.")
+    fw = db.get_setting(f"fw:{sid}")
+    return {"inventory": inv, "firmware_check": json.loads(fw) if fw else None, "running": inventory.is_running(sid)}
+
+
+@app.post("/api/servers/{sid}/firmware-check", dependencies=[Depends(require_auth)])
+async def firmware_check(sid: int, download: bool = False):
+    row = get_row(sid)
+    inv = inventory.cached(sid)
+    if not inv:
+        try:
+            inv = await inventory.collect(row)
+        except ssh.SSHError as e:
+            raise HTTPException(400, f"Need the inventory first and SSH failed: {e}")
+    try:
+        res = await firmware.check(inv, force_download=download)
+    except RuntimeError as e:
+        raise HTTPException(400, str(e))
+    db.set_setting(f"fw:{sid}", json.dumps(res))
+    return res
+
+
+@app.get("/api/servers/{sid}/host-ips", dependencies=[Depends(require_auth)])
+async def host_ips(sid: int):
+    """Match the server's NIC MAC addresses to IPs this hub has seen (ARP table + last network scan)."""
+    inv = inventory.cached(sid) or {}
+    macs = {(n.get("mac") or "").upper().replace("-", ":"): n.get("fqdd") for n in inv.get("nics", []) if n.get("mac")}
+    seen = await asyncio.to_thread(discovery.arp_table)
+    for r in discovery.state.get("results", []):
+        if r.get("mac"):
+            seen.setdefault(r["ip"], r["mac"])
+    out = []
+    for ip, mac in seen.items():
+        if mac.upper() in macs:
+            name = next((r.get("name") or r.get("hostname") for r in discovery.state.get("results", []) if r["ip"] == ip), None)
+            out.append({"ip": ip, "mac": mac.upper(), "nic": macs[mac.upper()], "name": name})
+    return {"ips": sorted(out, key=lambda x: x["ip"]), "macs": list(macs)}
+
+
+@app.get("/api/firmware/status", dependencies=[Depends(require_auth)])
+def firmware_status():
+    return {"catalog": firmware.catalog_info(), "state": firmware.state}
+
+
+@app.post("/api/firmware/catalog", dependencies=[Depends(require_auth)])
+async def upload_catalog(request: Request):
+    data = await request.body()
+    if len(data) > 200_000_000:
+        raise HTTPException(400, "Too big")
+    try:
+        firmware.save_uploaded(data)
+    except Exception as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True, "catalog": firmware.catalog_info()}
 
 
 @app.websocket("/ws/vnc/{sid}")

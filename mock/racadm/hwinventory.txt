@@ -1,0 +1,109 @@
+[InstanceID: System.Embedded.1]
+Device Type = System
+Model = Dell Storage NX3230
+ServiceTag = 26P1TF2
+SystemID = 1574
+BIOSVersionString = 2.1.7
+LifecycleControllerVersion = 2.30.30.30
+SysMemTotalSize = 65536 MB
+PowerState = 2
+AssetTag =
+ChassisServiceTag = 26P1TF2
+-------------------------------------------------------------------
+[InstanceID: CPU.Socket.1]
+Device Type = CPU
+Model = Intel(R) Xeon(R) CPU E5-2630 v3 @ 2.40GHz
+NumberOfProcessorCores = 8
+NumberOfEnabledThreads = 16
+CurrentClockSpeed = 2400 MHz
+PrimaryStatus = OK
+-------------------------------------------------------------------
+[InstanceID: CPU.Socket.2]
+Device Type = CPU
+Model = Intel(R) Xeon(R) CPU E5-2630 v3 @ 2.40GHz
+NumberOfProcessorCores = 8
+NumberOfEnabledThreads = 16
+CurrentClockSpeed = 2400 MHz
+PrimaryStatus = OK
+-------------------------------------------------------------------
+[InstanceID: DIMM.Socket.A1]
+Device Type = Memory
+Size = 16384 MB
+Speed = 2133 MHz
+CurrentOperatingSpeed = 1866 MHz
+MemoryType = DDR-4
+Manufacturer = Samsung
+PartNumber = M393A2G40DB0-CPB
+SerialNumber = 12345678
+Rank = Double Rank
+PrimaryStatus = OK
+-------------------------------------------------------------------
+[InstanceID: DIMM.Socket.B1]
+Device Type = Memory
+Size = 16384 MB
+Speed = 2133 MHz
+CurrentOperatingSpeed = 1866 MHz
+MemoryType = DDR-4
+Manufacturer = Samsung
+PartNumber = M393A2G40DB0-CPB
+SerialNumber = 12345679
+Rank = Double Rank
+PrimaryStatus = OK
+-------------------------------------------------------------------
+[InstanceID: PSU.Slot.1]
+Device Type = PowerSupply
+Model = PWR SPLY,750W,RDNT,DELTA
+TotalOutputPower = 750 W
+FirmwareVersion = 00.1C.53
+PartNumber = 0Y9VFCA01
+PrimaryStatus = OK
+RedundancyStatus = Fully Redundant
+-------------------------------------------------------------------
+[InstanceID: PSU.Slot.2]
+Device Type = PowerSupply
+Model = PWR SPLY,750W,RDNT,DELTA
+TotalOutputPower = 750 W
+FirmwareVersion = 00.1C.53
+PrimaryStatus = Critical
+RedundancyStatus = Lost
+-------------------------------------------------------------------
+[InstanceID: NIC.Integrated.1-1-1]
+Device Type = NIC
+ProductName = Intel(R) Ethernet 10G 4P X540/I350 rNDC - 24:6E:96:00:11:20
+CurrentMACAddress = 24:6E:96:00:11:20
+LinkStatus = Up
+LinkSpeed = 1 Gbps
+LinkDuplex = Full Duplex
+FamilyVersion = 16.5.20
+VendorName = Intel Corp
+PCIVendorID = 8086
+PCIDeviceID = 1528
+PCISubVendorID = 1028
+PCISubDeviceID = 1F61
+-------------------------------------------------------------------
+[InstanceID: NIC.Integrated.1-3-1]
+Device Type = NIC
+ProductName = Intel(R) Gigabit 4P X540/I350 rNDC - 24:6E:96:00:11:24
+CurrentMACAddress = 24:6E:96:00:11:24
+LinkStatus = Down
+LinkSpeed = Unknown
+FamilyVersion = 16.5.20
+PCIVendorID = 8086
+PCIDeviceID = 1521
+PCISubVendorID = 1028
+PCISubDeviceID = 1F61
+-------------------------------------------------------------------
+[InstanceID: RAID.Integrated.1-1]
+Device Type = PCIDevice
+Description = PERC H730 Mini
+Manufacturer = LSI Logic / Symbios Logic
+PCIVendorID = 1000
+PCIDeviceID = 005D
+PCISubVendorID = 1028
+PCISubDeviceID = 1F49
+SlotType = Not Applicable
+-------------------------------------------------------------------
+[InstanceID: iDRAC.Embedded.1-1]
+Device Type = iDRACCard
+FirmwareVersion = 2.30.30.30
+-------------------------------------------------------------------

@@ -1,0 +1,47 @@
+RAC Information:
+RAC Date/Time           = Thu Dec 18 01:40:12 2026
+
+Firmware Version        = 2.30.30.30
+Firmware Build          = 50
+Last Firmware Update    = 03/14/2016 10:22:10
+Hardware Version        = 0.01
+MAC Address             = 18:66:DA:A1:B2:C3
+
+Common settings:
+Register DNS RAC Name   = 0
+DNS RAC Name            = idrac-26P1TF2
+Current DNS Domain      =
+Domain Name from DHCP   = Disabled
+
+IPv4 settings:
+Enabled                 = 1
+Current IP Address      = 192.168.0.203
+Current IP Gateway      = 192.168.0.1
+Current IP Netmask      = 255.255.255.0
+DHCP Enabled            = 0
+Current DNS Server 1    = 192.168.0.1
+Current DNS Server 2    = 0.0.0.0
+DNS Servers from DHCP   = Disabled
+
+System Information:
+System Model            = Dell Storage NX3230
+System Revision         = I
+System BIOS Version     = 2.1.7
+Service Tag             = 26P1TF2
+Express Svc Code        = 4729931626
+Host Name               = HOMER-NAS
+OS Name                 = Microsoft Windows Storage Server 2012 R2 Standard
+OS Version              = 6.3 Build 9600
+Power Status            = ON
+Fresh Air Capable       = No
+
+Watchdog Information:
+Recovery Action         = None
+Present countdown value = 479 seconds
+Initial countdown value = 480 seconds
+
+Embedded NIC MAC Addresses:
+NIC.Integrated.1-1-1    Ethernet                = 24:6E:96:00:11:20
+NIC.Integrated.1-2-1    Ethernet                = 24:6E:96:00:11:22
+NIC.Integrated.1-3-1    Ethernet                = 24:6E:96:00:11:24
+NIC.Integrated.1-4-1    Ethernet                = 24:6E:96:00:11:25

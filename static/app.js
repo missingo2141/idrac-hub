@@ -211,6 +211,8 @@ function card(s) {
     <div class="sub">${esc(s.model || "")} ${s.service_tag ? "· " + esc(s.service_tag) : ""} · <span class="mono">${esc(s.server.host)}</span></div>
     ${s.ok === false ? `<span class="badge crit">Unreachable</span>` : s.ok == null ? `<span class="badge">Polling…</span>` :
       `<span class="badge ${sevClass(s.health)}">Health: ${esc(s.health || "?")}</span>`}
+    ${s.raid && s.raid.health !== "OK" ? `<span class="badge ${s.raid.health === "Critical" ? "crit" : "warn"}">RAID ${esc(s.raid.health.toLowerCase())}</span>` : s.raid ? `<span class="badge ok">RAID OK</span>` : ""}
+    ${s.updates ? `<span class="badge warn">${s.updates} update${s.updates === 1 ? "" : "s"}</span>` : ""}
     ${fp && (fp.pct != null || fp.failsafe) ? `<span class="badge ${fp.failsafe ? "warn" : ""}">Fans: ${fp.failsafe ? "failsafe" : fp.pct + "% (hub)"}</span>` : ""}
     <div class="stats" style="margin-top:10px">
       <div class="stat"><div class="k">CPU</div><div class="v" style="color:${tempColor(s.cpu_temp)}">${s.cpu_temp ?? "—"}${s.cpu_temp != null ? "°" : ""}</div></div>
@@ -252,7 +254,8 @@ function drawBulk() {
 }
 
 // ------------------------------------------------------------------ server detail
-const TABS = [["overview", "Overview"], ["console", "Console"], ["fans", "Fans & thermal"], ["power", "Power & boot"],
+const TABS = [["overview", "Overview"], ["console", "Console"], ["hardware", "Hardware"], ["storage", "Storage / RAID"],
+  ["network", "Network"], ["firmware", "Firmware"], ["fans", "Fans & thermal"], ["power", "Power & boot"],
   ["cli", "Command line"], ["logs", "Logs"], ["edit", "Settings"]];
 
 async function renderServer(id, tab) {
@@ -272,7 +275,8 @@ async function renderServer(id, tab) {
     <div id="tab"></div>`;
   $("#rf").onclick = async () => { $("#rf").disabled = true; await api("POST", `/api/servers/${id}/refresh`).catch(e => toast(e.message, 1)); route(); };
   const T = $("#tab");
-  ({overview: tabOverview, console: tabConsole, fans: tabFans, power: tabPower, cli: tabCli, logs: tabLogs, edit: tabEdit})[tab]?.(T, id, s, st, x, d);
+  ({overview: tabOverview, console: tabConsole, hardware: tabHardware, storage: tabStorage, network: tabNetwork,
+    firmware: tabFirmware, fans: tabFans, power: tabPower, cli: tabCli, logs: tabLogs, edit: tabEdit})[tab]?.(T, id, s, st, x, d);
   if (tab === "overview") timer = every(async () => {
     const d2 = await api("GET", `/api/servers/${id}`).catch(() => null);
     if (d2 && location.hash.startsWith(`#/server/${id}`) && (location.hash.endsWith("overview") || location.hash.split("/").length === 3))
@@ -337,47 +341,155 @@ function drawChart(cv, H) {
 }
 
 // ---- console
-function tabConsole(T, id, s) {
+function tabConsole(T, id, s, st, x) {
   T.innerHTML = `<div class="cols">
-    <div class="panel"><div class="row"><h2 class="grow" style="margin:0">Live screen preview</h2>
-      <label style="margin:0;display:flex;gap:6px;align-items:center;color:var(--text)"><input type="checkbox" id="auto" style="width:auto"> auto-refresh (5s)</label>
+    <div class="panel"><div class="row"><h2 class="grow" style="margin:0">Screen preview</h2>
+      <label style="margin:0;display:flex;gap:6px;align-items:center;color:var(--text)"><input type="checkbox" id="auto" style="width:auto"> auto-refresh</label>
       <button id="snap">Refresh</button></div>
-      <img class="shot" id="shot" alt="Server screen" style="margin-top:10px">
-      <div class="muted" id="shotmsg" style="margin-top:6px;font-size:12px">Screenshot via Redfish (iDRAC9). Read-only.</div></div>
+      <img class="shot" id="shot" alt="" style="margin-top:10px">
+      <div class="muted" id="shotmsg" style="margin-top:6px;font-size:12px">Loading preview…</div></div>
     <div class="panel"><h2>Remote control</h2>
-      <h3>Option 1 · iDRAC HTML5 console (new tab, auto-login)</h3>
-      <p class="muted">Opens the iDRAC's own virtual console using a one-time session — no password prompt on iDRAC9 4.x+. Full keyboard/mouse, virtual media, power controls.</p>
-      <button class="primary" id="kvm">Launch iDRAC console ↗</button>
-      <h3>Option 2 · Embedded console (inside the Hub)</h3>
-      <p class="muted">Uses the iDRAC's built-in VNC server, tunnelled through the Hub, so it works from anywhere the Hub is reachable. Needs an Enterprise/Datacenter licence. Clicking Enable sets a fresh VNC password and turns VNC on (port ${s.vnc_port}).</p>
-      <div class="row"><button id="vncen">${s.has_vnc_password ? "Re-enable / reset VNC" : "Enable VNC on this iDRAC"}</button>
-        <button class="primary" id="vncopen" ${s.has_vnc_password ? "" : "disabled"}>Open embedded console</button></div>
+      <p>Full keyboard and mouse control of the server's screen, right here in the Hub. The first time, the Hub turns on the iDRAC's built-in VNC server and sets it up for you.</p>
+      <div class="row"><button class="primary" id="open" style="font-size:16px;padding:10px 18px">Open remote console</button>
+        <button id="repair" title="Resets the iDRAC's VNC settings and password">Repair</button></div>
+      <div id="licinfo" class="muted" style="margin-top:10px;font-size:13px"></div>
+      <h3>Other ways in</h3>
+      <div class="row"><button id="kvm">iDRAC's own console ↗</button><a href="https://${esc(s.host)}${s.port !== 443 ? ":" + s.port : ""}/" target="_blank" rel="noopener"><button>iDRAC web UI ↗</button></a></div>
+      <p class="muted" style="font-size:12px">The iDRAC's own console logs you in automatically on iDRAC9 (firmware 4.x+); on older iDRACs it asks for the iDRAC login.</p>
       <h3>Virtual media</h3>
       <div class="row"><input id="iso" placeholder="http://nas/isos/proxmox.iso  or  //share/path.iso" class="grow"><button id="mount">Mount</button><button id="eject">Eject</button></div>
-      <p class="muted" style="font-size:12px">Remote file share mount (HTTP/HTTPS/NFS/CIFS) — the iDRAC fetches the image itself.</p>
+      <p class="muted" style="font-size:12px">The iDRAC fetches the image itself from an HTTP/HTTPS/NFS/CIFS share.</p>
     </div></div>`;
-  let it = null;
-  const load = () => { const img = $("#shot"); if (!img) return clearInterval(it);
-    const u = `/api/servers/${id}/screenshot?t=${Date.now()}`;
-    fetch(u).then(async r => { if (!r.ok) throw new Error((await r.json()).detail); return r.blob(); })
-      .then(b => { img.src = URL.createObjectURL(b); $("#shotmsg").textContent = "Updated " + new Date().toLocaleTimeString(); })
-      .catch(e => $("#shotmsg").textContent = "Preview unavailable: " + e.message); };
+  let it = null, busy = false;
+  const load = async () => {
+    const img = $("#shot"); if (!img || busy) return; busy = true;
+    try {
+      const r = await fetch(`/api/servers/${id}/screenshot?t=${Date.now()}`);
+      if (!r.ok) throw new Error((await r.json()).detail);
+      img.src = URL.createObjectURL(await r.blob()); img.style.minHeight = "0";
+      $("#shotmsg").textContent = "Updated " + new Date().toLocaleTimeString();
+    } catch (e) { if ($("#shotmsg")) $("#shotmsg").textContent = e.message; }
+    busy = false;
+  };
   load();
   $("#snap").onclick = load;
-  $("#auto").onchange = e => { clearInterval(it); if (e.target.checked) { it = every(load, 5000); timer = it; } };
+  $("#auto").onchange = e => { clearInterval(it); if (e.target.checked) { it = every(load, 8000); timer = it; } };
+  api("GET", `/api/servers/${id}/inventory`).then(r => {
+    const l = r.inventory?.license; const el = $("#licinfo"); if (!el || !l) return;
+    el.innerHTML = l.level ? (l.console === false ? `<div class="callout">Licence: <b>${esc(l.name)}</b>. Remote console needs an iDRAC Enterprise or Datacenter licence.</div>` :
+      `Licence: <b>${esc(l.name)}</b> ✓`) : "";
+  }).catch(() => {});
+  const openConsole = repair => window.open(`/console/${id}${repair ? "?repair=1" : ""}`, `console${id}`, "width=1180,height=860");
+  $("#open").onclick = () => openConsole(false);
+  $("#repair").onclick = () => openConsole(true);
   $("#kvm").onclick = async () => {
     const w = window.open("about:blank", "_blank");
-    try { const r = await api("GET", `/api/servers/${id}/kvm-url`);
-      if (!r.auto_login) toast("Auto-login not supported on this iDRAC — log in normally. (" + (r.error || "") + ")", 1);
-      w.location = r.url; } catch (e) { w.close(); toast(e.message, 1); }
+    try { const r = await api("GET", `/api/servers/${id}/kvm-url`); w.location = r.url;
+      if (!r.auto_login) toast("This iDRAC will ask you to log in.", 0); } catch (e) { w.close(); toast(e.message, 1); }
   };
-  $("#vncen").onclick = async () => {
-    if (!await confirmBox("Turn on the iDRAC VNC server with a new random password? Anyone with the password and network access to port " + s.vnc_port + " can control the screen.", "Enable", false)) return;
-    try { const r = await api("POST", `/api/servers/${id}/vnc/enable`); toast("VNC enabled via " + r.via); $("#vncopen").disabled = false; } catch (e) { toast(e.message, 1); }
-  };
-  $("#vncopen").onclick = () => window.open(`/console/${id}`, `console${id}`, "width=1100,height=800");
   $("#mount").onclick = () => act(id, "media_insert", {url: $("#iso").value});
   $("#eject").onclick = () => act(id, "media_eject");
+}
+
+// ---- inventory helpers
+const hbadge = h => `<span class="badge ${h === "OK" ? "ok" : h === "Critical" ? "crit" : h === "Warning" ? "warn" : ""}">${esc(h || "?")}</span>`;
+function tbl(rows, cols) {
+  if (!rows || !rows.length) return `<p class="muted">None reported.</p>`;
+  return `<div style="overflow-x:auto"><table><tr>${cols.map(c => `<th>${esc(c[0])}</th>`).join("")}</tr>${rows.map(r => `<tr>${cols.map(c => `<td>${typeof c[1] === "function" ? c[1](r) : esc(r[c[1]] ?? "")}</td>`).join("")}</tr>`).join("")}</table></div>`;
+}
+async function withInventory(T, id, render, refresh) {
+  T.innerHTML = `<div class="panel"><p class="muted">${refresh ? "Reading hardware inventory from the iDRAC over SSH (iDRAC8 can take 30–90 s)…" : "Loading…"}</p></div>`;
+  let r;
+  try { r = await api("GET", `/api/servers/${id}/inventory${refresh ? "?refresh=1" : ""}`); }
+  catch (e) {
+    T.innerHTML = `<div class="panel"><div class="callout">${esc(e.message)}</div><button id="invretry">Try again</button></div>`;
+    $("#invretry").onclick = () => withInventory(T, id, render, true); return;
+  }
+  const inv = r.inventory; if (!T.isConnected) return;
+  T.innerHTML = `<div class="row" style="margin-bottom:10px"><span class="muted">Inventory read ${ago(inv.collected)} via racadm${inv.refresh_error ? ` — <span style="color:var(--warn)">refresh failed: ${esc(inv.refresh_error)}</span>` : ""}</span>
+    <span class="grow"></span><button id="invref">Refresh inventory</button></div><div id="invbody"></div>` +
+    (Object.keys(inv.errors || {}).length ? `<details style="margin-top:10px"><summary class="muted">Some racadm commands failed</summary><pre class="out">${esc(Object.entries(inv.errors).map(([k, v]) => k + ": " + v).join("\n"))}</pre></details>` : "");
+  $("#invref").onclick = () => withInventory(T, id, render, true);
+  render($("#invbody"), inv, r);
+}
+
+function tabHardware(T, id) {
+  withInventory(T, id, (B, inv) => {
+    const S = inv.system, L = inv.license;
+    B.innerHTML = `<div class="cols">
+      <div class="panel"><h2>System</h2><table>
+        ${[["Model", S.model], ["Service tag", S.service_tag], ["Express service code", S.express_code], ["Host name", S.host_name], ["Operating system", [S.os_name, S.os_version].filter(Boolean).join(" ")],
+           ["BIOS", S.bios], ["iDRAC firmware", S.idrac_fw], ["Lifecycle Controller", S.lc_version], ["Total memory", S.memory_total], ["iDRAC licence", L?.name], ["Chassis tag", S.chassis !== S.service_tag ? S.chassis : null]]
+          .filter(r => r[1]).map(r => `<tr><td class="muted">${r[0]}</td><td>${esc(r[1])}</td></tr>`).join("")}</table>
+        ${S.service_tag ? `<p><a href="https://www.dell.com/support/home/en-au/product-support/servicetag/${esc(S.service_tag)}/overview" target="_blank" rel="noopener">Dell support page for ${esc(S.service_tag)} ↗</a> (warranty, manuals, downloads)</p>` : ""}</div>
+      <div class="panel"><h2>Processors</h2>${tbl(inv.cpus, [["Socket", "slot"], ["Model", "model"], ["Cores", "cores"], ["Threads", "threads"], ["Speed", "speed"], ["Health", r => hbadge(r.health)]])}
+        <h2 style="margin-top:16px">Power supplies</h2>${tbl(inv.psus, [["Slot", "slot"], ["Model", "model"], ["Output", "watts"], ["Firmware", "firmware"], ["Health", r => hbadge(r.health)]])}</div>
+      <div class="panel" style="grid-column:1/-1"><h2>Memory <span class="muted" style="font-weight:400">(${inv.memory.length} DIMMs${S.memory_total ? ", " + esc(S.memory_total) + " total" : ""})</span></h2>
+        ${tbl(inv.memory, [["Slot", "slot"], ["Size", "size"], ["Speed", "speed"], ["Type", "type"], ["Rank", "rank"], ["Manufacturer", "manufacturer"], ["Part number", "part"], ["Serial", "serial"], ["Health", r => hbadge(r.health)]])}</div>
+      <div class="panel" style="grid-column:1/-1"><h2>PCIe devices</h2>${tbl(inv.pcie, [["Device", "fqdd"], ["Name", "name"], ["Manufacturer", "manufacturer"], ["Slot", "slot"]])}</div>
+    </div>`;
+  });
+}
+
+function tabStorage(T, id) {
+  withInventory(T, id, (B, inv) => {
+    const st = inv.storage, rs = inv.raid_summary;
+    const prog = r => r.progress ? `<div class="bar" style="margin-top:4px"><i style="width:${parseInt(r.progress) || 0}%;background:var(--warn)"></i></div><span class="muted" style="font-size:11px">${esc(r.operation || "")} ${esc(r.progress)}</span>` : "";
+    B.innerHTML = `${rs ? `<div class="callout ${rs.health === "OK" ? "info" : ""}" style="${rs.health === "Critical" ? "border-color:var(--crit);background:#2a1515" : ""}">${hbadge(rs.health)} <b>RAID: ${esc(rs.text)}</b></div>` : ""}
+      ${inv.issues.filter(i => /RAID|Disk|battery/i.test(i.text)).map(i => `<div class="issue ${sevClass(i.severity)}"><span class="i">${sevClass(i.severity) === "crit" ? "✖" : "▲"}</span><span>${esc(i.text)}</span></div>`).join("")}
+      <div class="panel" style="margin-top:12px"><h2>Virtual disks (arrays)</h2>${tbl(st.vdisks, [["Name", r => esc(r.name || r.fqdd)], ["RAID", "layout"], ["Size", "size"], ["State", r => esc(r.state) + prog(r)], ["Redundancy left", "redundancy"], ["Cache", r => esc([r.read, r.write].filter(Boolean).join(" / "))], ["Health", r => hbadge(r.health)]])}</div>
+      <div class="panel" style="margin-top:12px"><h2>Physical drives</h2>${tbl(st.pdisks, [["Bay", "slot"], ["Model", r => esc([r.manufacturer, r.model].filter(Boolean).join(" "))], ["Size", "size"], ["Type", r => esc([r.media, r.bus, r.rpm && r.rpm !== "Not Applicable" ? r.rpm + " rpm" : ""].filter(Boolean).join(" · "))],
+        ["State", r => esc(r.state) + (r.hotspare && r.hotspare !== "NO" ? ` <span class="badge">hot spare</span>` : "") + prog(r)], ["Predicted failure", r => r.failure_predicted ? `<b style="color:var(--crit)">YES</b>` : "no"],
+        ["Firmware", "firmware"], ["Serial", "serial"], ["Health", r => hbadge(r.health)]])}</div>
+      <div class="cols" style="margin-top:12px"><div class="panel"><h2>Controllers</h2>${tbl(st.controllers, [["Name", r => esc(r.name || r.fqdd)], ["Firmware", "firmware"], ["Cache", "cache"], ["Mode", "mode"], ["Health", r => hbadge(r.health)]])}</div>
+      <div class="panel"><h2>Batteries</h2>${tbl(st.batteries, [["Name", r => esc(r.name || r.fqdd)], ["State", "state"], ["Health", r => hbadge(r.health)]])}</div></div>`;
+  });
+}
+
+function tabNetwork(T, id, s) {
+  withInventory(T, id, async (B, inv) => {
+    const n = inv.idrac_net;
+    B.innerHTML = `<div class="cols"><div class="panel"><h2>iDRAC network</h2><table>
+      ${[["IP address", n.ip], ["Subnet mask", n.netmask], ["Gateway", n.gateway], ["DHCP", n.dhcp], ["DNS servers", [n.dns1, n.dns2].filter(x => x && x !== "0.0.0.0").join(", ")],
+         ["DNS name", n.dns_name], ["Domain", n.domain], ["MAC address", n.mac], ["Port", n.nic_selection], ["Link", [n.speed && n.speed + " Mb/s", n.duplex].filter(Boolean).join(" ")], ["VLAN", n.vlan === "Enabled" ? "VLAN " + n.vlan_id : n.vlan]]
+        .filter(r => r[1]).map(r => `<tr><td class="muted">${r[0]}</td><td class="mono">${esc(r[1])}</td></tr>`).join("")}</table></div>
+      <div class="panel"><h2>Server (host OS) addresses</h2><div id="hostips" class="muted">Looking up…</div>
+        <p class="muted" style="font-size:12px">Matched by the NICs' MAC addresses against what this Hub can see on the network (its ARP table and the last network scan). iDRACs don't know the host OS's IP addresses unless Dell's iDRAC Service Module is installed in the OS.</p></div>
+      <div class="panel" style="grid-column:1/-1"><h2>Network adapters</h2>${tbl(inv.nics, [["Port", "fqdd"], ["Adapter", "name"], ["MAC", r => `<span class="mono">${esc(r.mac || "")}</span>`], ["Link", r => r.link ? `<span class="badge ${/up/i.test(r.link) ? "ok" : ""}">${esc(r.link)}</span>` : ""], ["Speed", "speed"], ["Firmware", "firmware"]])}</div></div>`;
+    try {
+      const h = await api("GET", `/api/servers/${id}/host-ips`);
+      $("#hostips").innerHTML = h.ips.length ? tbl(h.ips, [["IP", r => `<span class="mono">${esc(r.ip)}</span>`], ["Name", "name"], ["Port", "nic"], ["MAC", r => `<span class="mono">${esc(r.mac)}</span>`]]) :
+        `Not seen yet. Run a scan of the server's subnet on the Discover page, then come back.`;
+    } catch (e) { $("#hostips").textContent = e.message; }
+  });
+}
+
+function tabFirmware(T, id) {
+  withInventory(T, id, (B, inv, r) => {
+    const fc = r.firmware_check;
+    const idrac8 = /^2\./.test(inv.system.idrac_fw || "");
+    const draw = fc => {
+      const rows = fc ? fc.rows : inv.firmware.map(f => ({name: f.name, fqdd: f.fqdd, installed: f.version, status: "unchecked"}));
+      const sbadge = r => ({update: `<span class="badge warn">Update available</span>`, current: `<span class="badge ok">Up to date</span>`, check: `<span class="badge">Check manually</span>`,
+        "not-found": `<span class="badge">Not in catalog</span>`, unchecked: `<span class="badge">Not checked</span>`, unknown: `<span class="badge">?</span>`})[r.status] || esc(r.status);
+      $("#fwtable").innerHTML = (fc ? `<p>${fc.updates ? `<b style="color:var(--warn)">${fc.updates} update${fc.updates === 1 ? "" : "s"} available</b>` : `<b style="color:var(--ok)">Everything matched is up to date</b>`}
+          <span class="muted"> · checked ${ago(fc.checked)} against Dell's catalog (${new Date((fc.catalog?.downloaded || 0) * 1000).toLocaleDateString()}) · ${fc.catalog_components} packages for this model</span></p>` : "") +
+        tbl(rows, [["Component", r => esc(r.name || r.fqdd) + (r.package && r.status === "check" ? `<div class="muted" style="font-size:11px">${esc(r.package)}</div>` : "")], ["Installed", r => `<span class="mono">${esc(r.installed)}</span>`],
+          ["Latest", r => r.latest ? `<span class="mono">${esc(r.latest)}</span>` : ""], ["Status", sbadge], ["Priority", r => r.criticality ? `<span class="badge ${/urgent|critical/i.test(r.criticality) ? "crit" : ""}">${esc(r.criticality)}</span>` : ""],
+          ["Released", r => esc((r.date || "").replace(/T.*/, ""))], ["", r => r.url && r.status === "update" ? `<a href="${esc(r.url)}" target="_blank" rel="noopener">Download ↗</a>` : ""]]);
+    };
+    B.innerHTML = `${idrac8 ? `<div class="callout">This is an iDRAC7/8 server. Dell's last iDRAC8 firmware is <b>2.86.86.86</b> (end of support Feb 2024). Updating the iDRAC first makes everything else more reliable — including this Hub's console and API access.</div>` : ""}
+      <div class="panel"><div class="row"><h2 class="grow" style="margin:0">Firmware</h2><span id="fwstate" class="muted"></span><button class="primary" id="fwcheck">Check for updates</button></div>
+        <div id="fwtable" style="margin-top:10px"></div>
+        <p class="muted" style="font-size:12px;margin-top:10px">Compared with Dell's official update catalog (downloads.dell.com, the same one Dell's update tools use), matched by system ID, PCI IDs and model. To install: download the .EXE package and upload it in the iDRAC web UI (Maintenance → System Update), or mount it with racadm.</p></div>`;
+    draw(fc);
+    $("#fwcheck").onclick = async () => {
+      $("#fwcheck").disabled = true; $("#fwstate").textContent = "Checking — the first check downloads Dell's catalog (~20 MB) and reads it, which can take a minute or two…";
+      try { const res = await api("POST", `/api/servers/${id}/firmware-check`); draw(res); $("#fwstate").textContent = ""; }
+      catch (e) { $("#fwstate").innerHTML = `<span style="color:var(--crit)">${esc(e.message)}</span>`; }
+      $("#fwcheck").disabled = false;
+    };
+  });
 }
 
 // ---- fans
@@ -644,6 +756,9 @@ async function renderSettings() {
       <div style="margin-top:10px"><button class="primary" id="savep">Save</button></div></div>
     <div class="panel"><h2>Admin password</h2><label>Current</label><input type="password" id="cp"><label>New</label><input type="password" id="np">
       <div style="margin-top:10px"><button class="primary" id="savepw">Change</button></div></div>
+    <div class="panel" style="grid-column:1/-1"><h2>Dell firmware catalog</h2><div id="catinfo" class="muted">…</div>
+      <p class="muted" style="font-size:12px">Downloaded automatically (weekly) for the Firmware tab. If this server can't reach downloads.dell.com, download <span class="mono">https://downloads.dell.com/catalog/Catalog.xml.gz</span> on another PC and upload it here.</p>
+      <div class="row"><input type="file" id="catfile" accept=".gz,.xml" style="max-width:340px"><button id="catup">Upload catalog</button></div></div>
     <div class="panel" style="grid-column:1/-1"><div class="row"><h2 class="grow" style="margin:0">Updates</h2><button id="upchk">Check now</button></div>
       <div id="upd" class="muted">Checking GitHub…</div></div>
     <div class="panel" style="grid-column:1/-1"><div class="row"><h2 class="grow" style="margin:0">Hub log</h2><button id="lg">Refresh</button></div>
@@ -684,6 +799,12 @@ async function renderSettings() {
     const au = $("#upauto"); if (au) au.onchange = async () => { try { await api("POST", "/api/update/auto", {enabled: au.checked}); toast(au.checked ? "Nightly updates on" : "Nightly updates off"); } catch (e) { toast(e.message, 1); au.checked = !au.checked; } };
   };
   $("#upchk").onclick = () => loadUpd(true); loadUpd();
+  const loadCat = async () => { const f = await api("GET", "/api/firmware/status").catch(() => null); if (!f || !$("#catinfo")) return;
+    $("#catinfo").textContent = f.catalog.present ? `Catalog downloaded ${new Date(f.catalog.downloaded * 1000).toLocaleString()} (${(f.catalog.size / 1e6).toFixed(1)} MB)${f.catalog.stale ? " — will refresh on next check" : ""}` : "Not downloaded yet — happens on the first firmware check."; };
+  loadCat();
+  $("#catup").onclick = async () => { const file = $("#catfile").files[0]; if (!file) return toast("Choose Catalog.xml.gz first", 1);
+    const r = await fetch("/api/firmware/catalog", {method: "POST", body: file}); const j = await r.json();
+    r.ok ? (toast("Catalog uploaded"), loadCat()) : toast(j.detail, 1); };
   $("#savep").onclick = async () => { await api("PUT", "/api/settings", {poll_interval: +$("#pi").value}); toast("Saved"); };
   $("#savepw").onclick = async () => { try { await api("POST", "/api/auth/password", {password: $("#cp").value, new_password: $("#np").value}); toast("Changed — log in again"); location.hash = "#/login"; } catch (e) { toast(e.message, 1); } };
 }

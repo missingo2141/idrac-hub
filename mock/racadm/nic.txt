@@ -1,0 +1,10 @@
+[Key=iDRAC.Embedded.1#NIC.1]
+DNSDomainName=
+DNSRacName=idrac-26P1TF2
+Enable=Enabled
+MACAddress=18:66:DA:A1:B2:C3
+Selection=Dedicated
+Speed=1000
+Duplex=Full
+VLanEnable=Disabled
+VLanID=1

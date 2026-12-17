@@ -137,9 +137,17 @@ async def poll_one(row):
         c = await client_for(row)
         d = await asyncio.wait_for(c.summary(), 60)
         temp = _cpu_temp(d["temps"])
+        issues = build_issues(d)
+        from . import inventory
+        inv = inventory.cached(sid)
+        if inv:   # RAID / disk / PSU / DIMM problems from the last hardware inventory
+            have = {i["text"] for i in issues}
+            issues += [i for i in inv.get("issues", []) if i["text"] not in have]
+            rank = {"Critical": 0, "Warning": 1}
+            issues.sort(key=lambda i: rank.get(i["severity"], 2))
         entry = {
             "id": sid, "ok": True, "error": None, "updated": time.time(), "data": d,
-            "issues": build_issues(d), "cpu_temp": temp, "inlet": _inlet(d["temps"]),
+            "issues": issues, "cpu_temp": temp, "inlet": _inlet(d["temps"]),
         }
         h = history.setdefault(sid, deque(maxlen=240))
         h.append({"t": int(time.time()), "cpu": temp, "inlet": entry["inlet"],
@@ -177,12 +185,37 @@ def wake():
     _wake.set()
 
 
+INVENTORY_EVERY = 6 * 3600
+_inv_task = None
+
+
+async def _inventory_refresher():
+    """Refresh one stale inventory at a time in the background (racadm hwinventory is slow)."""
+    from . import inventory
+    for r in db.q("SELECT * FROM servers"):
+        inv = inventory.cached(r["id"])
+        if (not inv or time.time() - inv.get("collected", 0) > INVENTORY_EVERY) and status.get(r["id"], {}).get("ok"):
+            try:
+                await inventory.collect(r)
+                print(f"[inventory] refreshed {r['name']}", flush=True)
+            except Exception as e:
+                print(f"[inventory] {r['name']}: {e}", flush=True)
+
+
 async def loop():
+    global _inv_task
+    from . import legacyweb
     while True:
         try:
             await poll_all()
         except Exception as e:
             print("poll error", e)
+        try:
+            await legacyweb.cleanup()
+        except Exception:
+            pass
+        if _inv_task is None or _inv_task.done():
+            _inv_task = asyncio.create_task(_inventory_refresher())
         interval = int(db.get_setting("poll_interval", "30"))
         _wake.clear()
         try:

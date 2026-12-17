@@ -1,0 +1,8 @@
+[Key=iDRAC.Embedded.1#IPv4.1]
+Address=192.168.0.203
+DHCPEnable=Disabled
+DNS1=192.168.0.1
+DNS2=0.0.0.0
+Enable=Enabled
+Gateway=192.168.0.1
+Netmask=255.255.255.0

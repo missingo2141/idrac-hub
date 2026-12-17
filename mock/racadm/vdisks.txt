@@ -1,0 +1,29 @@
+Disk.Virtual.0:RAID.Integrated.1-1
+   Status                           = Ok
+   DeviceDescription                = Virtual Disk 0 on Integrated RAID Controller 1
+   Name                             = OS
+   RollupStatus                     = Ok
+   State                            = Online
+   OperationalState                 = Not applicable
+   Layout                           = Raid-1
+   Size                             = 278.88 GB
+   MediaType                        = HDD
+   ReadPolicy                       = Read Ahead
+   WritePolicy                      = Write Back
+   StripeSize                       = 64K
+   RemainingRedundancy              = 1
+Disk.Virtual.1:RAID.Integrated.1-1
+   Status                           = Degraded
+   DeviceDescription                = Virtual Disk 1 on Integrated RAID Controller 1
+   Name                             = DATA
+   RollupStatus                     = Critical
+   State                            = Degraded
+   OperationalState                 = Rebuilding
+   OperationProgress                = 42 %
+   Layout                           = Raid-5
+   Size                             = 21830.50 GB
+   MediaType                        = HDD
+   ReadPolicy                       = Adaptive Read Ahead
+   WritePolicy                      = Write Back
+   StripeSize                       = 256K
+   RemainingRedundancy              = 0

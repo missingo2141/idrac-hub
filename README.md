@@ -8,10 +8,22 @@ A self-hosted web app for managing many Dell iDRACs from one screen.
 - **Command-line actions as buttons**: forced fan speed, return to automatic fans, the third-party PCIe cooling toggle, iDRAC9 thermal settings, power actions, one-time boot, the identify LED, iDRAC restart and clearing the SEL.
 - **Fan policy run by the Hub**: a static % or a temperature curve, with a failsafe. If a temperature goes over the limit, or the iDRAC can't be read, fan control goes back to the iDRAC.
 - **Bulk actions** across the servers you select: power, fans, LED or any racadm command.
+- **Hardware inventory** (racadm over SSH, works on iDRAC7, 8 and 9):
+  - System details: model, service tag, OS and host name, BIOS / iDRAC / Lifecycle Controller versions, licence.
+  - CPUs, every memory DIMM, power supplies and PCIe devices.
+  - Refreshed in the background every 6 hours.
+- **Storage / RAID**: virtual disks with RAID level, state, rebuild progress and remaining redundancy; every physical drive (model, size, state, predicted failure, firmware, serial); controllers and batteries. Problems appear on the dashboard.
+- **Network**:
+  - The iDRAC's IP settings.
+  - The server's network adapters, with MAC addresses, link state and speed.
+  - The host OS's IP addresses, found by matching those MAC addresses against the network.
+- **Firmware / "what needs updating"**:
+  - Compares installed firmware with Dell's official update catalogue (BIOS, iDRAC, RAID, NICs, power supplies, drives).
+  - Shows priority, release date and download links.
 - **Screen control**:
-  1. A live screenshot preview (Redfish).
+  1. A live screenshot preview (Redfish on iDRAC9, the web-UI preview on iDRAC7/8).
   2. A one-click iDRAC HTML5 console that logs you in with a one-time session, so there's no password prompt.
-  3. An **embedded console inside the Hub**: noVNC, tunnelled to the iDRAC's VNC server. It supports Ctrl+Alt+Del, F-keys and typing from the clipboard.
+  3. An **embedded console inside the Hub**: one button. The Hub turns on and configures the iDRAC's VNC server by itself, checks it's answering, and resets it if the password is rejected. It also reconnects if the link drops, and tells you clearly if the iDRAC's licence doesn't include a console. It supports Ctrl+Alt+Del, F-keys and typing from the clipboard.
   4. Virtual media mount and eject by URL.
 - **Command line**: a racadm terminal (over SSH), an ipmitool terminal and a Redfish API explorer where links are clickable.
 - **Logs**: the SEL and the Lifecycle log, with a filter. There's also a Hub activity/audit log.

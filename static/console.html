@@ -28,29 +28,79 @@
   <button id="fs">Fullscreen</button><button id="re">Reconnect</button>
 </div>
 <div id="screen"></div>
+<div id="overlay" style="position:fixed;inset:48px 0 0 0;display:flex;align-items:center;justify-content:center;pointer-events:none">
+  <div class="panel" id="ovbox" style="max-width:560px;pointer-events:auto"></div></div>
 <script type="module">
 import RFB from "/novnc/core/rfb.js";
 import KeyTable from "/novnc/core/input/keysym.js";
 
 const id = location.pathname.split("/").pop();
 const $ = s => document.querySelector(s);
-let rfb;
+const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+let rfb, server, repaired = false, retries = 0, wantClose = false;
 
-async function connect() {
-  const [srv, vnc] = await Promise.all([fetch(`/api/servers/${id}`).then(r => r.json()), fetch(`/api/servers/${id}/vnc`).then(r => r.json())]);
-  document.title = `${srv.server.name} · Console`;
-  $("#title").textContent = srv.server.name;
-  if (!vnc.password) { $("#status").textContent = "VNC not enabled yet — enable it on the Console tab."; return; }
+function show(html, buttons = []) {
+  $("#overlay").style.display = "flex";
+  $("#ovbox").innerHTML = html + (buttons.length ? `<div class="row" style="margin-top:14px">${buttons.map((b, i) => `<button data-b="${i}" class="${b.primary ? "primary" : ""}">${esc(b.label)}</button>`).join("")}</div>` : "");
+  buttons.forEach((b, i) => $(`[data-b="${i}"]`).onclick = b.run);
+}
+const hide = () => $("#overlay").style.display = "none";
+const status = t => $("#status").textContent = t;
+
+async function prepare(repair) {
+  show(`<h2>Getting the console ready…</h2><p class="muted" id="steps">${repair ? "Resetting the iDRAC's VNC settings" : "Checking the iDRAC"}…</p>`);
+  const r = await fetch(`/api/servers/${id}/console/prepare`, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({repair})});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) return {ok: false, message: j.detail || r.statusText};
+  return j;
+}
+
+async function start(repair = false) {
+  wantClose = false;
+  const old = rfb; rfb = null;          // stale handlers of the old connection now ignore their events
+  try { old?.disconnect(); } catch {}
+  if (!server) server = (await (await fetch(`/api/servers/${id}`)).json()).server;
+  document.title = `${server.name} · Console`; $("#title").textContent = server.name;
+  const p = await prepare(repair);
+  if (!p.ok) {
+    const webui = `https://${server.host}${server.port !== 443 ? ":" + server.port : ""}/`;
+    show(`<h2>${p.reason === "license" ? "Remote console isn't licensed on this iDRAC" : "Couldn't start the console"}</h2>
+      <p style="white-space:pre-wrap">${esc(p.message)}</p>${p.steps ? `<p class="muted" style="font-size:12px">${p.steps.map(esc).join(" → ")}</p>` : ""}`,
+      [{label: "Try again", primary: true, run: () => start(false)}, {label: "Repair", run: () => start(true)},
+       {label: "Open iDRAC web UI", run: () => window.open(webui, "_blank")}]);
+    status("Not connected"); return;
+  }
+  const vnc = await (await fetch(`/api/servers/${id}/vnc`)).json();
+  connect(vnc.password);
+}
+
+function connect(password) {
+  show(`<h2>Connecting…</h2>`);
   $("#screen").innerHTML = "";
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  rfb = new RFB($("#screen"), `${proto}://${location.host}/ws/vnc/${id}`, {credentials: {password: vnc.password}, wsProtocols: ["binary"]});
+  const me = rfb = new RFB($("#screen"), `${proto}://${location.host}/ws/vnc/${id}`, {credentials: {password}, wsProtocols: ["binary"]});
   rfb.scaleViewport = $("#scale").value === "fit";
   rfb.viewOnly = $("#vo").checked;
   rfb.focusOnClick = true;
-  rfb.addEventListener("connect", () => $("#status").textContent = "Connected");
-  rfb.addEventListener("disconnect", e => $("#status").textContent = e.detail.clean ? "Disconnected" : "Connection lost — check VNC is enabled, licence, and port reachable from the Hub");
-  rfb.addEventListener("securityfailure", e => $("#status").textContent = "VNC auth failed: " + (e.detail.reason || "") + " (re-enable VNC to reset the password)");
-  rfb.addEventListener("desktopname", e => $("#status").textContent = "Connected · " + e.detail.name);
+  me.addEventListener("connect", () => { if (me !== rfb) return; retries = 0; hide(); status("Connected"); me.focus(); });
+  me.addEventListener("desktopname", e => { if (me === rfb) status("Connected · " + e.detail.name); });
+  me.addEventListener("securityfailure", () => {
+    if (me !== rfb) return;
+    me._secfail = true;
+    if (!repaired) { repaired = true; status("Password rejected — resetting VNC…"); start(true); return; }
+    show(`<h2>The iDRAC rejected the VNC password</h2><p>Even after resetting it. Another tool may be changing the iDRAC's VNC settings.</p>`,
+      [{label: "Repair again", primary: true, run: () => { repaired = false; start(true); }}]);
+  });
+  me.addEventListener("disconnect", e => {
+    if (wantClose || me !== rfb || me._secfail) return;
+    if (!e.detail.clean && retries < 3) {
+      retries++; status(`Connection dropped — reconnecting (${retries}/3)…`);
+      setTimeout(() => connect(password), 2500 * retries); return;
+    }
+    show(`<h2>Disconnected</h2><p class="muted">${e.detail.clean ? "The iDRAC closed the session (another VNC viewer may have taken over, or it timed out)." : "Lost the connection to the iDRAC."}</p>`,
+      [{label: "Reconnect", primary: true, run: () => { retries = 0; start(false); }}, {label: "Repair", run: () => start(true)}]);
+    status("Disconnected");
+  });
 }
 
 const K = KeyTable;
@@ -77,8 +127,9 @@ $("#paste").onclick = async () => {
 $("#scale").onchange = () => rfb && (rfb.scaleViewport = $("#scale").value === "fit");
 $("#vo").onchange = () => rfb && (rfb.viewOnly = $("#vo").checked);
 $("#fs").onclick = () => document.documentElement.requestFullscreen?.();
-$("#re").onclick = () => { try { rfb?.disconnect(); } catch {} connect(); };
-connect();
+$("#re").onclick = () => { retries = 0; start(false); };
+window.addEventListener("beforeunload", () => { wantClose = true; });
+start(new URLSearchParams(location.search).has("repair"));
 </script>
 </body>
 </html>
