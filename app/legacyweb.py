@@ -27,6 +27,10 @@ class LegacyError(Exception):
     pass
 
 
+class _Relogin(Exception):
+    pass
+
+
 class _Session:
     def __init__(self, host, port, user, password):
         self.base = f"https://{host}" + ("" if port == 443 else f":{port}")
@@ -67,23 +71,24 @@ class _Session:
                     await self._login()
                 ts = int(time.time() * 1000)
                 try:
-                    r = await self.client.get(f"{self.base}/data?get=consolepreview[auto%20{ts}]", headers=self._h())
-                    if (r.status_code in (401, 403) or "<authResult>" in r.text) and attempt == 0:
-                        self.client = None
-                        continue
-                    said = re.sub(r"\s+", " ", r.text)[:160]
-                    last = None
-                    for i in range(8):
-                        await asyncio.sleep(1.0 if i < 4 else 2.0)
-                        for path in (f"/capconsole/scapture0.png?{ts}", f"/capconsole/scapture0.png"):
-                            img = await self.client.get(self.base + path, headers=self._h())
+                    said, last = "", None
+                    for mode in ("auto", "manual"):
+                        r = await self.client.get(f"{self.base}/data?get=consolepreview[{mode}%20{ts}]", headers=self._h())
+                        if (r.status_code in (401, 403) or "<authResult>" in r.text) and attempt == 0:
+                            raise _Relogin()
+                        said = re.sub(r"\s+", " ", r.text)[:120]
+                        for i in range(5):
+                            await asyncio.sleep(1.0 if i < 3 else 2.0)
+                            img = await self.client.get(f"{self.base}/capconsole/scapture0.png?{ts}", headers=self._h())
                             if img.content[:4] == b"\x89PNG" or img.content[:3] == b"\xff\xd8\xff":
                                 self.last = time.time()
                                 return img.content
-                            last = f"HTTP {img.status_code} {img.headers.get('content-type', '')} {len(img.content)} bytes"
-                    raise LegacyError("the iDRAC didn't produce a preview image (it needs the server powered on with "
-                                      f"video, and a licence that includes the console). iDRAC replied: preview request "
-                                      f"HTTP {r.status_code} '{said}', image {last}")
+                            last = f"HTTP {img.status_code} {len(img.content)} bytes"
+                    raise LegacyError("the iDRAC made no preview image - usually the server's screen is off/asleep or "
+                                      f"has no video signal (preview request HTTP {r.status_code} '{said}', image {last})")
+                except _Relogin:
+                    self.client = None
+                    continue
                 except httpx.HTTPError as e:
                     if attempt == 0:
                         self.client = None

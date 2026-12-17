@@ -561,8 +561,9 @@ async def kvm_url(sid: int):
         return {"url": f"{c.base}/console", "auto_login": False, "error": str(e)}
 
 
-async def enable_vnc(row):
-    """Turn on the iDRAC's built-in VNC server with a fresh password (Redfish on iDRAC9, racadm otherwise)."""
+async def enable_vnc(row, current=None):
+    """Turn on the iDRAC's built-in VNC server with a fresh password (Redfish on iDRAC9, racadm otherwise).
+    Only changes what isn't right already - iDRAC7 racadm over SSH is slow."""
     sid = row["id"]
     vpw = "".join(secrets.choice("abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(8))
     c = await poller.client_for(row)
@@ -574,16 +575,29 @@ async def enable_vnc(row):
         await c.set_attributes(attrs, "iDRAC.Embedded.1")
     except RedfishError as e1:
         host, user, pw = poller.creds(row)
-        cmds = ["racadm set iDRAC.VNCServer.Enable 1",
-                f"racadm set iDRAC.VNCServer.Password {vpw}",
-                f"racadm set iDRAC.VNCServer.Port {int(row['vnc_port'])}",
-                "racadm set iDRAC.VNCServer.SSLEncryptionBitLength 0",
-                "racadm set iDRAC.VNCServer.SSLEncryptionBitLength Disabled",   # some firmware wants the word
-                "racadm set iDRAC.VNCServer.Timeout 10800",
-                "racadm get iDRAC.VNCServer"]
         try:
+            if current is None:
+                current = parse_vnc_settings((await ssh.run_many(host, row["ssh_port"], user, pw,
+                                                                 ["racadm get iDRAC.VNCServer"], timeout=60))
+                                             ["racadm get iDRAC.VNCServer"])
+            cmds = []
+            if (current.get("enable") or "").lower() not in ("1", "enabled"):
+                cmds.append("racadm set iDRAC.VNCServer.Enable 1")
+            cmds.append(f"racadm set iDRAC.VNCServer.Password {vpw}")
+            if str(current.get("port") or "") != str(row["vnc_port"]):
+                cmds.append(f"racadm set iDRAC.VNCServer.Port {int(row['vnc_port'])}")
+            if (current.get("ssl") or "").lower() not in ("0", "disabled"):
+                cmds.append("racadm set iDRAC.VNCServer.SSLEncryptionBitLength 0")
+            if not (current.get("timeout") or "").isdigit() or int(current["timeout"]) < 3600:
+                cmds.append("racadm set iDRAC.VNCServer.Timeout 10800")
+            cmds.append("racadm get iDRAC.VNCServer")
             out = await ssh.run_many(host, row["ssh_port"], user, pw, cmds, timeout=60)
-        except ssh.SSHError as e2:
+            ssl_cmd = "racadm set iDRAC.VNCServer.SSLEncryptionBitLength 0"
+            if ssl_cmd in out and "ERROR" in out[ssl_cmd].upper():   # some firmware wants the word
+                out.update(await ssh.run_many(host, row["ssh_port"], user, pw,
+                                              ["racadm set iDRAC.VNCServer.SSLEncryptionBitLength Disabled",
+                                               "racadm get iDRAC.VNCServer"], timeout=60))
+        except (ssh.SSHError, asyncio.TimeoutError) as e2:
             raise HTTPException(400, f"Couldn't turn on the iDRAC's VNC server. Redfish: {e1}. racadm/SSH: {e2}")
         bad = [f"{c_}: {o}" for c_, o in out.items() if "ERROR" in o.upper() and "SSLEncryption" not in c_
                and "Timeout" not in c_ and not c_.startswith("racadm get")]
@@ -593,11 +607,11 @@ async def enable_vnc(row):
                        "Turn it off in the iDRAC web UI: iDRAC Settings > Services > VNC Server > SSL Encryption = Disabled")
         if bad:
             msg = "\n".join(bad)
-            if "licen" in msg.lower() or "LIC" in msg:
+            if "licen" in msg.lower():
                 raise HTTPException(400, "The iDRAC refused to turn on VNC because of its licence. "
                                          "The virtual console needs an iDRAC Enterprise (or Datacenter) licence.")
             raise HTTPException(400, f"The iDRAC refused the VNC settings:\n{msg}")
-        how = "racadm"
+        how = f"racadm ({ssh.mode(host) or 'ssh'})"
     db.execute("UPDATE servers SET vnc_password_enc=? WHERE id=?", (encrypt(vpw), sid))
     db.audit(sid, "vnc_enable", how)
     return how
@@ -651,13 +665,18 @@ async def _console_prepare(sid: int, body: PrepareIn):
     steps = []
     inv = inventory.cached(sid) or {}
     lic = inv.get("license") or {}
-    if not lic.get("level"):
+    current = None
+    if not lic.get("level") or body.repair or not row["vnc_password_enc"]:
         try:
             host, user, pw = poller.creds(row)
-            txt = await ssh.run(host, row["ssh_port"], user, pw, "racadm license view", timeout=25)
-            lic = inventory.normalise({"license": txt})["license"]
+            cmds = (["racadm license view"] if not lic.get("level") else []) + ["racadm get iDRAC.VNCServer"]
+            out = await ssh.run_many(host, row["ssh_port"], user, pw, cmds, timeout=45)
+            if "racadm license view" in out:
+                lic = inventory.normalise({"license": out["racadm license view"]})["license"]
+            v = parse_vnc_settings(out.get("racadm get iDRAC.VNCServer", ""))
+            current = v if v.get("enable") is not None else None
         except Exception:
-            lic = {}
+            pass
     if lic.get("level"):
         steps.append(f"Licence: {lic.get('name')}")
         if lic.get("console") is False:
@@ -672,7 +691,7 @@ async def _console_prepare(sid: int, body: PrepareIn):
             return {"ok": True, "steps": steps, "license": lic}
         steps.append(f"VNC check: {pr['detail']}")
     steps.append("Setting up the iDRAC's VNC server…")
-    how = await enable_vnc(get_row(sid))
+    how = await enable_vnc(get_row(sid), current)
     steps.append(f"VNC enabled via {how}")
     row = get_row(sid)
     pr = {"detail": "no answer"}
@@ -732,8 +751,8 @@ async def _console_check(sid: int):
             add("iDRAC VNC settings", okv, f"Enable={v['enable']} Port={v['port']} SSL encryption={v['ssl']} "
                                            f"Timeout={v['timeout']}" + ("" if okv else " — Repair fixes this"))
     pr = await vnccheck.probe(row["host"], row["vnc_port"],
-                              decrypt(row["vnc_password_enc"]) if row["vnc_password_enc"] else None)
-    add(f"VNC port {row['vnc_port']} from the Hub", pr["ok"] and (pr["stage"] == "auth" or not row["vnc_password_enc"]),
+                              decrypt(row["vnc_password_enc"]) if row["vnc_password_enc"] else None, want_frame=True)
+    add(f"VNC port {row['vnc_port']} from the Hub", pr["ok"] and (pr["stage"] in ("auth", "frame") or not row["vnc_password_enc"]),
         pr["detail"] + (f" · {pr.get('version')} · security: {', '.join(pr.get('security') or [])}" if pr.get("version") else "")
         + ("" if row["vnc_password_enc"] else " · the Hub hasn't set a VNC password yet (Open console does that)"))
     try:

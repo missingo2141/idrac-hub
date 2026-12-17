@@ -1,5 +1,8 @@
 """Run racadm (or any CLI command) on an iDRAC / CMC over SSH."""
 import asyncio
+import re
+import socket
+import time
 
 import paramiko
 
@@ -64,25 +67,117 @@ def _exec(client, command, timeout):
     return (out + ("\n" + err if err.strip() else "")).strip()
 
 
+_PROMPT = re.compile(r"(/admin1->|racadm>>|->|>>|[$#>])\s*$")
+
+
+def _shell(client, command, timeout):
+    """Type the command into an interactive shell - for iDRACs whose SSH won't run 'exec' commands."""
+    ch = client.invoke_shell(width=250, height=2000)
+    ch.settimeout(0.8)
+
+    def read_until(pred, limit):
+        buf, end = "", time.time() + limit
+        while time.time() < end:
+            try:
+                data = ch.recv(65536)
+                if not data:
+                    break
+                buf += data.decode(errors="replace")
+                if pred(buf):
+                    break
+            except socket.timeout:
+                if pred(buf, idle=True):
+                    break
+        return buf
+
+    try:
+        read_until(lambda b, idle=False: bool(_PROMPT.search(b.rstrip("\r\n ") + " ")) and idle, 20)
+        ch.send(command + "\r\n")
+        started = time.time()
+
+        def done(b, idle=False):
+            body = b.split("\n", 1)[1] if "\n" in b else ""
+            tail = body.rstrip("\r\n ")
+            return bool(body.strip()) and idle and bool(_PROMPT.search(tail + " ")) and time.time() - started > 1.5
+        out = read_until(done, timeout)
+        try:
+            ch.send("exit\r\n")
+        except Exception:
+            pass
+    finally:
+        ch.close()
+    lines = out.replace("\r", "").split("\n")
+    if lines and command.strip() in lines[0]:
+        lines = lines[1:]                      # echoed command
+    while lines and (not lines[-1].strip() or _PROMPT.fullmatch(lines[-1].strip()) or lines[-1].strip().endswith("->")):
+        lines.pop()                            # trailing prompt
+    return "\n".join(lines).strip()
+
+
+# iDRAC7 (and some iDRAC8 firmware) SSH quirks: only one 'exec' per connection ("SSH session not
+# active" afterwards), or 'exec' refused outright ("Invalid packet blocking"). We learn per iDRAC.
+_BROKEN = ("ssh session not active", "invalid packet blocking", "unable to open channel", "channel closed",
+           "administratively prohibited", "connect failed")
+_mode: dict = {}   # host -> "multi" | "single" | "shell"
+
+
+def _bad(text):
+    t = (text or "").lower()
+    return any(b in t for b in _BROKEN)
+
+
 def _run_many_sync(host, port, user, password, commands, timeout):
-    client = _connect(host, port, user, password)
     out = {}
+    client = None
+    mode = _mode.get(host, "multi")
+
+    def attempt(fn):
+        try:
+            return fn()
+        except Exception as e:
+            return f"ERROR: {e}"
     try:
         for cmd in commands:
-            try:
-                out[cmd] = _exec(client, cmd, timeout)
-            except Exception as e:
-                out[cmd] = f"ERROR: {e}"
+            m = mode
+            while True:
+                if m == "multi":
+                    fresh = client is None
+                    if fresh:
+                        client = _connect(host, port, user, password)
+                    res = attempt(lambda: _exec(client, cmd, timeout))
+                    if not _bad(res):
+                        break
+                    client.close()
+                    client = None
+                    m = "shell" if fresh else "single"   # fresh connection refused exec -> use a shell
+                    continue
+                c = _connect(host, port, user, password)
+                try:
+                    res = attempt(lambda: _shell(c, cmd, timeout) if m == "shell" else _exec(c, cmd, timeout))
+                finally:
+                    c.close()
+                if m == "single" and _bad(res):
+                    m = "shell"
+                    continue
+                break
+            if not _bad(res):
+                mode = _mode[host] = m   # remember what works for this iDRAC
+            out[cmd] = res
         return out
     finally:
-        client.close()
+        if client:
+            client.close()
+
+
+def mode(host):
+    return _mode.get(host)
 
 
 async def run(host, port, user, password, command, timeout=60):
     # Ad-hoc commands (console setup, racadm tab, thermal) don't queue behind a background inventory
     # read - iDRACs allow a couple of SSH sessions, and the inventory only ever uses one.
     r = await asyncio.wait_for(asyncio.to_thread(_run_many_sync, host, port, user, password, [command], timeout),
-                               timeout + 40)
+                               timeout * 3 + 60)
     v = r[command]
     if v.startswith("ERROR: ") and "timed out" in v.lower():
         raise SSHError(v[7:])
@@ -97,4 +192,4 @@ async def run_many(host, port, user, password, commands, timeout=180, background
     if background:
         async with _lock(host):
             return await job
-    return await asyncio.wait_for(job, timeout * len(commands) + 40)
+    return await asyncio.wait_for(job, timeout * len(commands) + 120)

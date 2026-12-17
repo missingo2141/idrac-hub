@@ -24,7 +24,7 @@ def _vnc_key(pw: str) -> bytes:
 SEC_NAMES = {1: "None", 2: "VNC password", 16: "Tight", 18: "TLS", 19: "VeNCrypt (TLS)", 30: "Apple"}
 
 
-async def probe(host, port, password=None, timeout=6):
+async def probe(host, port, password=None, timeout=6, want_frame=False):
     """Returns {'ok': bool, 'stage': ..., 'detail': ..., 'version': ..., 'security': [...]}"""
     try:
         r, w = await asyncio.wait_for(asyncio.open_connection(host, port), timeout)
@@ -66,7 +66,47 @@ async def probe(host, port, password=None, timeout=6):
         if res != 0:
             return {"ok": False, "stage": "auth", "version": ver, "security": names,
                     "detail": "the iDRAC rejected the VNC password the Hub has saved (Repair sets a new one)"}
-        return {"ok": True, "stage": "auth", "version": ver, "security": names, "detail": "password accepted"}
+        if not want_frame:
+            return {"ok": True, "stage": "auth", "version": ver, "security": names, "detail": "password accepted"}
+        # ClientInit (shared) -> ServerInit tells us the screen size; then ask for one full frame
+        w.write(b"\x01")
+        await w.drain()
+        width, height = struct.unpack(">HH", await asyncio.wait_for(r.readexactly(4), timeout))
+        pf = await r.readexactly(16)
+        nlen = struct.unpack(">I", await r.readexactly(4))[0]
+        name = (await r.readexactly(nlen)).decode(errors="replace")
+        info = {"ok": True, "stage": "frame", "version": ver, "security": names, "width": width, "height": height,
+                "name": name, "bpp": pf[0]}
+        if width == 0 or height == 0:
+            info.update(ok=False, detail=f"password accepted, but the iDRAC reports a {width}x{height} screen - "
+                                         "the server is sending no video (powered off, screen asleep or no signal)")
+            return info
+        w.write(struct.pack(">BxHi", 2, 1, 0))                       # SetEncodings: Raw only
+        w.write(struct.pack(">BBHHHH", 3, 0, 0, 0, width, height))   # full FramebufferUpdateRequest
+        await w.drain()
+        try:
+            while True:
+                t = (await asyncio.wait_for(r.readexactly(1), 8))[0]
+                if t == 0:
+                    nrect = struct.unpack(">xH", await r.readexactly(3))[0]
+                    info["detail"] = f"password accepted · screen {width}x{height} · picture received ({nrect} rectangle(s))"
+                    return info
+                if t == 2:      # bell
+                    continue
+                if t == 3:      # server cut text
+                    ln = struct.unpack(">xxxI", await r.readexactly(7))[0]
+                    await r.readexactly(ln)
+                    continue
+                if t == 1:      # colour map
+                    _, n = struct.unpack(">xHH", await r.readexactly(5))
+                    await r.readexactly(6 * n)
+                    continue
+                info.update(ok=False, detail=f"password accepted · screen {width}x{height} · unexpected message type {t}")
+                return info
+        except asyncio.TimeoutError:
+            info.update(ok=False, detail=f"password accepted · screen {width}x{height}, but no picture arrived in 8 s - "
+                                         "the server's screen is probably asleep or has no signal (try 'Wake screen')")
+            return info
     except asyncio.IncompleteReadError:
         return {"ok": False, "stage": "handshake", "detail": "the VNC server closed the connection during the "
                 "handshake (another VNC session may be active - the iDRAC allows only one, or VNC is disabled)"}

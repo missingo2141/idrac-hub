@@ -99,7 +99,30 @@ function connect(password) {
   rfb.scaleViewport = $("#scale").value === "fit";
   rfb.viewOnly = $("#vo").checked;
   rfb.focusOnClick = true;
-  me.addEventListener("connect", () => { if (me !== rfb) return; retries = 0; hide(); status("Connected"); me.focus(); });
+  let gotFrame = false;
+  try {   // noVNC has no public "picture received" event: watch for the first real pixel rectangle
+    const handle = me._handleRect.bind(me);   // (pseudo-encodings like desktop size are negative)
+    me._handleRect = () => {
+      const enc = me._FBU.encoding, done = handle();
+      if (done && enc >= 0 && !gotFrame) { gotFrame = true; if (me === rfb) { hide(); status("Connected"); } }
+      return done;
+    };
+  } catch {}
+  const wake = () => { try { me.sendKey(KeyTable.XK_Shift_L, "ShiftLeft", true); me.sendKey(KeyTable.XK_Shift_L, "ShiftLeft", false); } catch {} };
+  me.addEventListener("connect", () => {
+    if (me !== rfb) return; retries = 0; hide(); status("Connected"); me.focus();
+    setTimeout(() => { if (me === rfb && !gotFrame) { status("Connected - waking the screen…"); wake(); } }, 3000);
+    setTimeout(() => {
+      if (me !== rfb || gotFrame) return;
+      status("Connected - no picture");
+      show(`<h2>Connected, but the server isn't sending a picture</h2>
+        <p>The VNC login worked, so the console itself is fine. The server's screen is probably <b>asleep, blanked or showing no signal</b> (common on Windows servers), or the server is off.</p>
+        <p class="muted" style="font-size:13px">Try waking it below. If the server is off, power it on from the Power & boot tab - the picture appears as soon as there's video.</p>`,
+        [{label: "Wake screen", primary: true, run: () => { wake(); try { me._mouseButtonMask = 0; me._sendMouse?.(5, 5, 0); } catch {} status("Sent wake-up…"); }},
+         {label: "Send Ctrl+Alt+Del", run: () => me.sendCtrlAltDel()},
+         {label: "Close this message", run: hide}]);
+    }, 7000);
+  });
   me.addEventListener("desktopname", e => { if (me === rfb) status("Connected · " + e.detail.name); });
   me.addEventListener("securityfailure", () => {
     if (me !== rfb) return;
