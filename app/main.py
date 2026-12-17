@@ -718,27 +718,32 @@ async def console_check(sid: int):
 
 
 async def _console_check(sid: int):
-    """Step-by-step report of everything the console and preview depend on."""
+    """Step-by-step report of everything the console and preview depend on, with timings."""
     row = get_row(sid)
     host, user, pw = poller.creds(row)
     rep = []
+    t0 = time.time()
 
-    def add(step, ok, detail):
-        rep.append({"step": step, "ok": ok, "detail": detail})
+    def add(step, ok, detail, since=None):
+        ms = round((time.time() - since) * 1000) if since else None
+        rep.append({"step": step, "ok": ok, "detail": detail, "ms": ms})
 
     st = poller.status.get(sid) or {}
     d = st.get("data") or {}
     add("iDRAC API (Redfish)", bool(st.get("ok")), f"{d.get('model') or ''} · iDRAC firmware {d.get('idrac_fw') or '?'}"
         if st.get("ok") else (st.get("error") or "not polled yet"))
     out = {}
+    t = time.time()
     try:
         out = await ssh.run_many(host, row["ssh_port"], user, pw,
-                                 ["racadm getversion", "racadm license view", "racadm get iDRAC.VNCServer"], timeout=60)
+                                 ["racadm getversion", "racadm license view", "racadm get iDRAC.VNCServer",
+                                  "racadm get iDRAC.VirtualConsole"], timeout=60)
         add("SSH + racadm", not out["racadm getversion"].startswith("ERROR"),
-            " · ".join(re.sub(r"\s*=\s*", " ", l.strip()) for l in out["racadm getversion"].splitlines() if "=" in l)[:200]
-            or out["racadm getversion"][:200])
-    except ssh.SSHError as e:
-        add("SSH + racadm", False, str(e))
+            f"SSH method: {ssh.mode(host) or '?'} · " +
+            (" · ".join(re.sub(r"\s*=\s*", " ", l.strip()) for l in out["racadm getversion"].splitlines() if "=" in l)[:200]
+             or out["racadm getversion"][:200]), t)
+    except (ssh.SSHError, asyncio.TimeoutError) as e:
+        add("SSH + racadm", False, str(e) or "timed out", t)
     if out:
         lic = inventory.normalise({"license": out.get("racadm license view", "")})["license"]
         add("Licence", lic.get("console") is not False, lic.get("name") or "couldn't read the licence: "
@@ -750,18 +755,43 @@ async def _console_check(sid: int):
             okv = v["enable"].lower() in ("1", "enabled") and (v.get("ssl") or "0").lower() in ("0", "disabled")
             add("iDRAC VNC settings", okv, f"Enable={v['enable']} Port={v['port']} SSL encryption={v['ssl']} "
                                            f"Timeout={v['timeout']}" + ("" if okv else " — Repair fixes this"))
-    pr = await vnccheck.probe(row["host"], row["vnc_port"],
-                              decrypt(row["vnc_password_enc"]) if row["vnc_password_enc"] else None, want_frame=True)
-    add(f"VNC port {row['vnc_port']} from the Hub", pr["ok"] and (pr["stage"] in ("auth", "frame") or not row["vnc_password_enc"]),
-        pr["detail"] + (f" · {pr.get('version')} · security: {', '.join(pr.get('security') or [])}" if pr.get("version") else "")
-        + ("" if row["vnc_password_enc"] else " · the Hub hasn't set a VNC password yet (Open console does that)"))
+        vc = {}
+        for line in out.get("racadm get iDRAC.VirtualConsole", "").splitlines():
+            if "=" in line:
+                k, val = line.lstrip("#").split("=", 1)
+                vc[k.strip()] = val.strip()
+        if vc:
+            keep = ["Enable", "PluginType", "MaxSessions", "ActiveSessions", "AccessPrivilege", "AttachState",
+                    "EncryptEnable", "LocalVideo", "Timeout"]
+            add("iDRAC virtual console settings", (vc.get("Enable", "Enabled").lower() in ("1", "enabled")),
+                " ".join(f"{k}={vc[k]}" for k in keep if k in vc) or str(vc)[:200])
+    vpw = decrypt(row["vnc_password_enc"]) if row["vnc_password_enc"] else None
+    t = time.time()
+    pr = await vnccheck.probe(row["host"], row["vnc_port"], vpw, want_frame=True)
+    add(f"VNC: login + picture (simple request)", pr["ok"] and pr["stage"] in ("auth", "frame"),
+        (pr["detail"] if pr.get("stage") != "frame" or not pr["ok"] else "password accepted · " + pr["detail"])
+        + (" · the Hub hasn't set a VNC password yet (Open console does that)" if not vpw else ""), t)
+    if vpw and pr.get("stage") == "frame":
+        t = time.time()
+        pr2 = await vnccheck.probe(row["host"], row["vnc_port"], vpw, want_frame=True, novnc_style=True)
+        add("VNC: picture as the browser console asks", pr2["ok"], pr2["detail"], t)
+        if not pr["ok"] and not pr2["ok"]:
+            add("Diagnosis", False, "The iDRAC's VNC server logs in fine but produces no video at all. That's the "
+                "iDRAC's video capture, not the Hub: restart the iDRAC (Power & boot > Restart iDRAC - the server "
+                "keeps running), wait ~3 minutes and try again. If the server's own screen is off/asleep, "
+                "a key press from the console normally wakes it.")
+        elif pr["ok"] and not pr2["ok"]:
+            add("Diagnosis", False, "The iDRAC sends a picture to a simple request but not to the browser console's "
+                "request - a compatibility problem in the Hub. Send this report so it can be fixed.")
+    t = time.time()
     try:
         await asyncio.wait_for(screenshot(sid), 45)
-        add("Screen preview", True, "working")
+        add("Screen preview", True, "working", t)
     except HTTPException as e:
-        add("Screen preview", False, e.detail)
+        add("Screen preview", False, e.detail, t)
     except asyncio.TimeoutError:
-        add("Screen preview", False, "timed out")
+        add("Screen preview", False, "timed out", t)
+    rep.append({"step": "Total", "ok": True, "detail": f"{round(time.time() - t0)} s", "ms": None})
     return {"report": rep, "host": row["host"], "name": row["name"]}
 
 

@@ -387,7 +387,9 @@ function tabConsole(T, id, s, st, x) {
     $("#ccreport").innerHTML = `<p class="muted">Checking (SSH, licence, VNC settings, VNC login, preview — up to a minute)…</p>`;
     try {
       const r = await api("POST", `/api/servers/${id}/console/check`);
-      $("#ccreport").innerHTML = diagHtml(r.report) + `<p class="muted" style="font-size:12px">Fix the first ✗ and the rest usually follows. "Repair" resets the iDRAC's VNC settings.</p>`;
+      $("#ccreport").innerHTML = diagHtml(r.report) + `<div class="row" style="margin-top:8px"><button id="cccopy">Copy report as text</button>
+        <span class="muted" style="font-size:12px">Fix the first ✗ and the rest usually follows.</span></div>`;
+      $("#cccopy").onclick = () => { navigator.clipboard.writeText(`${r.name} (${r.host})\n` + r.report.map(x => `${x.ok ? "OK  " : "FAIL"} ${x.step}: ${x.detail}${x.ms != null ? ` [${x.ms} ms]` : ""}`).join("\n")).then(() => toast("Copied")); };
     } catch (e) { $("#ccreport").innerHTML = `<div class="callout">${esc(e.message)}</div>`; }
   };
   $("#kvm").onclick = async () => {

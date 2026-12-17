@@ -24,7 +24,7 @@ def _vnc_key(pw: str) -> bytes:
 SEC_NAMES = {1: "None", 2: "VNC password", 16: "Tight", 18: "TLS", 19: "VeNCrypt (TLS)", 30: "Apple"}
 
 
-async def probe(host, port, password=None, timeout=6, want_frame=False):
+async def probe(host, port, password=None, timeout=6, want_frame=False, novnc_style=False):
     """Returns {'ok': bool, 'stage': ..., 'detail': ..., 'version': ..., 'security': [...]}"""
     try:
         r, w = await asyncio.wait_for(asyncio.open_connection(host, port), timeout)
@@ -81,7 +81,13 @@ async def probe(host, port, password=None, timeout=6, want_frame=False):
             info.update(ok=False, detail=f"password accepted, but the iDRAC reports a {width}x{height} screen - "
                                          "the server is sending no video (powered off, screen asleep or no signal)")
             return info
-        w.write(struct.pack(">BxHi", 2, 1, 0))                       # SetEncodings: Raw only
+        info["server_pf"] = f"{pf[0]}bpp depth {pf[1]} truecolour={pf[3]}"
+        if novnc_style:   # exactly what the browser console (noVNC) asks for
+            w.write(struct.pack(">Bxxx", 0) + struct.pack(">BBBBHHHBBBxxx", 32, 24, 0, 1, 255, 255, 255, 16, 8, 0))
+            encs = [1, 7, -260, 21, 16, 6, 5, 2, 0, -239, -223, -224, -258, -261, -307, -309, -312, -313]
+            w.write(struct.pack(">BxH", 2, len(encs)) + b"".join(struct.pack(">i", e) for e in encs))
+        else:
+            w.write(struct.pack(">BxHi", 2, 1, 0))                   # SetEncodings: Raw only, server's own pixel format
         w.write(struct.pack(">BBHHHH", 3, 0, 0, 0, width, height))   # full FramebufferUpdateRequest
         await w.drain()
         try:
@@ -89,7 +95,13 @@ async def probe(host, port, password=None, timeout=6, want_frame=False):
                 t = (await asyncio.wait_for(r.readexactly(1), 8))[0]
                 if t == 0:
                     nrect = struct.unpack(">xH", await r.readexactly(3))[0]
-                    info["detail"] = f"password accepted · screen {width}x{height} · picture received ({nrect} rectangle(s))"
+                    enc = None
+                    if nrect:
+                        hdr = await asyncio.wait_for(r.readexactly(12), 8)
+                        enc = struct.unpack(">i", hdr[8:12])[0]
+                    info["encoding"] = enc
+                    info["detail"] = (f"screen {width}x{height} ({info['server_pf']}) · picture received "
+                                      f"({nrect} rectangle(s), encoding {enc})")
                     return info
                 if t == 2:      # bell
                     continue
@@ -104,8 +116,7 @@ async def probe(host, port, password=None, timeout=6, want_frame=False):
                 info.update(ok=False, detail=f"password accepted · screen {width}x{height} · unexpected message type {t}")
                 return info
         except asyncio.TimeoutError:
-            info.update(ok=False, detail=f"password accepted · screen {width}x{height}, but no picture arrived in 8 s - "
-                                         "the server's screen is probably asleep or has no signal (try 'Wake screen')")
+            info.update(ok=False, detail=f"screen {width}x{height} ({info['server_pf']}) · NO picture within 8 s")
             return info
     except asyncio.IncompleteReadError:
         return {"ok": False, "stage": "handshake", "detail": "the VNC server closed the connection during the "
