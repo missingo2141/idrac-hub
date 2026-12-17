@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>iDRAC Hub</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header id="hdr" hidden>
+  <div class="brand">iDRAC <span>Hub</span></div>
+  <nav>
+    <a href="#/" data-nav="dash">Dashboard</a>
+    <a href="#/discover" data-nav="discover">Discover</a>
+    <a href="#/audit" data-nav="audit">Activity</a>
+    <a href="#/settings" data-nav="settings">Settings</a>
+  </nav>
+  <button onclick="openAddServer()" class="primary">+ Add iDRAC</button>
+  <button onclick="logout()">Log out</button>
+</header>
+<main id="app"></main>
+<script src="/static/app.js"></script>
+</body>
+</html>

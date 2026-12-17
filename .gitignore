@@ -1,0 +1,6 @@
+data/
+__pycache__/
+.venv/
+venv/
+update.json
+VERSION.json

@@ -1,0 +1,14 @@
+services:
+  idrac-hub:
+    build: .
+    container_name: idrac-hub
+    restart: unless-stopped
+    # Host networking so network discovery (incl. UDP/623 IPMI pings) sees your LAN
+    # and the hub can reach iDRAC VNC ports directly.
+    network_mode: host
+    environment:
+      - PORT=9443
+      # - HTTP_ONLY=1          # plain HTTP on PORT (use behind a reverse proxy)
+      # - IDRAC_HUB_KEY=...    # optional: supply the credential-encryption key yourself
+    volumes:
+      - ./data:/data

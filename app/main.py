@@ -1,0 +1,687 @@
+"""iDRAC Hub — one web UI for many Dell iDRACs."""
+import asyncio
+import base64
+import json
+import os
+import secrets
+import shlex
+import time
+from contextlib import asynccontextmanager
+
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, WebSocket
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from . import db, discovery, ipmi, net, poller, ssh, updates
+from .crypto import decrypt, encrypt, hash_password, verify_password
+from .redfish import RedfishClient, RedfishError
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+STATIC = os.path.join(ROOT, "static")
+NOVNC = os.environ.get("NOVNC_DIR", os.path.join(ROOT, "vendor", "novnc"))
+COOKIE = "hub_session"
+SESSION_TTL = 7 * 24 * 3600
+
+
+@asynccontextmanager
+async def lifespan(app):
+    task = asyncio.create_task(poller.loop())
+    yield
+    task.cancel()
+    for c in list(poller.clients.values()):
+        await c.close()
+
+
+app = FastAPI(title="iDRAC Hub", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def no_stale_files(request: Request, call_next):
+    resp = await call_next(request)
+    # Browsers must re-check the UI files every time (cheap: they get 304 Not Modified when unchanged)
+    if request.url.path.startswith(("/static/", "/novnc/")) or request.url.path in ("/",) \
+            or request.url.path.startswith("/console/"):
+        resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
+
+def _page(name):
+    with open(os.path.join(STATIC, name), encoding="utf-8") as f:
+        html = f.read()
+    v = updates.asset_version()
+    html = html.replace("/static/app.js", f"/static/app.js?v={v}").replace("/static/style.css", f"/static/style.css?v={v}")
+    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
+if os.path.isdir(NOVNC):
+    app.mount("/novnc", StaticFiles(directory=NOVNC), name="novnc")
+
+
+# ---------------------------------------------------------------- auth
+def _valid_token(token):
+    if not token:
+        return False
+    row = db.q("SELECT expires FROM sessions WHERE token=?", (token,), one=True)
+    return bool(row and row["expires"] > time.time())
+
+
+def require_auth(request: Request):
+    if not _valid_token(request.cookies.get(COOKIE)):
+        raise HTTPException(401, "Not logged in")
+
+
+class PasswordIn(BaseModel):
+    password: str
+    new_password: str | None = None
+
+
+def _start_session(request: Request, resp: Response):
+    tok = secrets.token_urlsafe(32)
+    db.execute("INSERT INTO sessions(token,expires) VALUES(?,?)", (tok, time.time() + SESSION_TTL))
+    db.execute("DELETE FROM sessions WHERE expires < ?", (time.time(),))
+    resp.set_cookie(COOKIE, tok, max_age=SESSION_TTL, httponly=True, samesite="strict",
+                    secure=request.url.scheme == "https")
+
+
+@app.get("/api/auth/state")
+def auth_state(request: Request):
+    return {"setup_needed": db.get_setting("admin_hash") is None,
+            "logged_in": _valid_token(request.cookies.get(COOKIE))}
+
+
+@app.post("/api/auth/setup")
+def auth_setup(body: PasswordIn, request: Request, resp: Response):
+    if db.get_setting("admin_hash"):
+        raise HTTPException(400, "Already set up")
+    if len(body.password) < 8:
+        raise HTTPException(400, "Use at least 8 characters")
+    db.set_setting("admin_hash", hash_password(body.password))
+    _start_session(request, resp)
+    return {"ok": True}
+
+
+@app.post("/api/auth/login")
+async def auth_login(body: PasswordIn, request: Request, resp: Response):
+    stored = db.get_setting("admin_hash")
+    if not stored or not verify_password(body.password, stored):
+        await asyncio.sleep(1.5)
+        raise HTTPException(401, "Wrong password")
+    _start_session(request, resp)
+    return {"ok": True}
+
+
+@app.post("/api/auth/logout")
+def auth_logout(request: Request, resp: Response):
+    db.execute("DELETE FROM sessions WHERE token=?", (request.cookies.get(COOKIE, ""),))
+    resp.delete_cookie(COOKIE)
+    return {"ok": True}
+
+
+@app.post("/api/auth/password", dependencies=[Depends(require_auth)])
+def auth_change(body: PasswordIn):
+    if not verify_password(body.password, db.get_setting("admin_hash", "")):
+        raise HTTPException(401, "Current password is wrong")
+    if not body.new_password or len(body.new_password) < 8:
+        raise HTTPException(400, "Use at least 8 characters")
+    db.set_setting("admin_hash", hash_password(body.new_password))
+    db.execute("DELETE FROM sessions")
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- servers
+class ServerIn(BaseModel):
+    name: str = ""
+    host: str
+    port: int = 443
+    username: str = "root"
+    password: str | None = None   # omit on edit to keep existing
+    group_name: str = ""
+    notes: str = ""
+    ssh_port: int = 22
+    vnc_port: int = 5901
+
+
+def public(row):
+    return {k: v for k, v in row.items() if not k.endswith("_enc")} | {
+        "fan_policy": json.loads(row.get("fan_policy") or "{}"),
+        "has_vnc_password": bool(row.get("vnc_password_enc")),
+    }
+
+
+def get_row(sid):
+    row = poller.server_row(sid)
+    if not row:
+        raise HTTPException(404, "No such server")
+    return row
+
+
+@app.post("/api/servers/test", dependencies=[Depends(require_auth)])
+async def test_server(body: ServerIn):
+    pw = body.password
+    if pw is None:
+        raise HTTPException(400, "Password required")
+    c = RedfishClient(body.host, body.username, pw, body.port)
+    try:
+        await c.ids()
+        s = await c.get(c.system_uri)
+        return {"ok": True, "model": s.get("Model"), "service_tag": s.get("SKU"), "power": s.get("PowerState")}
+    except Exception as e:
+        steps = await net.diagnose(body.host, body.port, body.username, pw, body.ssh_port)
+        return {"ok": False, "error": str(e) if isinstance(e, RedfishError) else net.describe(e), "steps": steps}
+    finally:
+        await c.close()
+
+
+class DiagIn(BaseModel):
+    host: str
+    port: int = 443
+    username: str | None = None
+    password: str | None = None
+    server_id: int | None = None
+
+
+@app.post("/api/diagnose", dependencies=[Depends(require_auth)])
+async def diagnose(body: DiagIn):
+    host, port, user, pw, sshp = body.host, body.port, body.username, body.password, 22
+    if body.server_id:
+        row = get_row(body.server_id)
+        host, port, sshp = row["host"], row["port"], row["ssh_port"]
+        user, pw = row["username"], decrypt(row["password_enc"])
+    return {"steps": await net.diagnose(host, port, user, pw, sshp), "hub": net.hub_info()}
+
+
+@app.get("/api/hub", dependencies=[Depends(require_auth)])
+async def hub():
+    return net.hub_info()
+
+
+@app.get("/api/log", dependencies=[Depends(require_auth)])
+def hub_log(lines: int = 200):
+    path = os.environ.get("IDRAC_HUB_LOG") or os.path.join(db.DATA_DIR, "hub.log")
+    if not os.path.exists(path):
+        return {"text": "(no log file - the hub is running in a console window, so output goes there)"}
+    with open(path, "rb") as f:
+        f.seek(0, 2)
+        size = f.tell()
+        f.seek(max(0, size - 200_000))
+        text = f.read().decode(errors="replace")
+    return {"text": "\n".join(text.splitlines()[-lines:])}
+
+
+@app.get("/api/servers", dependencies=[Depends(require_auth)])
+def list_servers():
+    return [public(r) for r in db.q("SELECT * FROM servers ORDER BY group_name, name")]
+
+
+@app.post("/api/servers", dependencies=[Depends(require_auth)])
+def add_server(body: ServerIn):
+    if not body.password:
+        raise HTTPException(400, "Password required")
+    if db.q("SELECT id FROM servers WHERE host=? AND port=?", (body.host, body.port), one=True):
+        raise HTTPException(409, f"{body.host} is already saved")
+    sid = db.execute(
+        "INSERT INTO servers(name,host,port,username,password_enc,group_name,notes,ssh_port,vnc_port,created)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (body.name or body.host, body.host, body.port, body.username, encrypt(body.password), body.group_name,
+         body.notes, body.ssh_port, body.vnc_port, time.time()))
+    db.audit(sid, "add", body.host)
+    poller.wake()
+    return {"id": sid}
+
+
+@app.put("/api/servers/{sid}", dependencies=[Depends(require_auth)])
+async def edit_server(sid: int, body: ServerIn):
+    row = get_row(sid)
+    pw_enc = encrypt(body.password) if body.password else row["password_enc"]
+    db.execute("UPDATE servers SET name=?,host=?,port=?,username=?,password_enc=?,group_name=?,notes=?,"
+               "ssh_port=?,vnc_port=? WHERE id=?",
+               (body.name or body.host, body.host, body.port, body.username, pw_enc, body.group_name, body.notes,
+                body.ssh_port, body.vnc_port, sid))
+    await poller.drop_client(sid)
+    poller.wake()
+    return {"ok": True}
+
+
+@app.delete("/api/servers/{sid}", dependencies=[Depends(require_auth)])
+async def delete_server(sid: int):
+    row = get_row(sid)
+    if poller.fan_state.get(sid, {}).get("pct") is not None:
+        try:
+            await ipmi.fan_auto(*poller.creds(row))
+        except Exception:
+            pass
+    db.execute("DELETE FROM servers WHERE id=?", (sid,))
+    await poller.drop_client(sid)
+    db.audit(sid, "delete", row["host"])
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- dashboard / detail
+@app.get("/api/dashboard", dependencies=[Depends(require_auth)])
+def dashboard():
+    out = []
+    for r in db.q("SELECT * FROM servers ORDER BY group_name, name"):
+        s = poller.status.get(r["id"], {})
+        d = s.get("data") or {}
+        out.append({
+            "server": public(r), "ok": s.get("ok"), "error": s.get("error"), "updated": s.get("updated"),
+            "issues": s.get("issues", []), "cpu_temp": s.get("cpu_temp"), "inlet": s.get("inlet"),
+            "power_state": d.get("power_state"), "health": d.get("health"), "model": d.get("model"),
+            "service_tag": d.get("service_tag"), "watts": (d.get("power") or {}).get("watts"),
+            "fans": d.get("fans", []), "idrac_fw": d.get("idrac_fw"),
+            "fan_policy_state": s.get("fan_policy_state"),
+            "spark": [h["cpu"] for h in list(poller.history.get(r["id"], []))[-40:]],
+        })
+    return {"servers": out, "poll_interval": int(db.get_setting("poll_interval", "30"))}
+
+
+@app.get("/api/servers/{sid}", dependencies=[Depends(require_auth)])
+def server_detail(sid: int):
+    row = get_row(sid)
+    return {"server": public(row), "status": poller.status.get(sid),
+            "history": list(poller.history.get(sid, []))}
+
+
+@app.post("/api/servers/{sid}/refresh", dependencies=[Depends(require_auth)])
+async def refresh(sid: int):
+    await poller.poll_one(get_row(sid))
+    return poller.status.get(sid)
+
+
+# ---------------------------------------------------------------- actions
+FAN_HELP_IDRAC9 = ("This iDRAC rejected the raw fan command. Dell blocked manual IPMI fan control on iDRAC9 "
+                   "3.34.34.34 and later — use the Thermal settings (minimum fan speed / offset / profile) "
+                   "instead, or downgrade iDRAC firmware.")
+
+
+async def do_action(row, action: str, p: dict):
+    sid = row["id"]
+    host, user, pw = poller.creds(row)
+    c = await poller.client_for(row)
+    try:
+        if action == "power":
+            await c.reset(p["reset_type"]); return f"Power action {p['reset_type']} sent"
+        if action == "identify":
+            await c.identify(bool(p.get("on", True))); return f"Identify LED {'on' if p.get('on', True) else 'off'}"
+        if action == "boot_once":
+            await c.boot_once(p["target"]); return f"Next boot: {p['target']} (once)"
+        if action == "idrac_reset":
+            await c.reset_idrac(); return "iDRAC restarting (takes ~2-4 min)"
+        if action == "clear_sel":
+            await c.clear_sel(); return "System event log cleared"
+        if action == "fan_manual":
+            try:
+                return await ipmi.fan_manual(host, user, pw, int(p["percent"]))
+            except ipmi.IPMIError as e:
+                if "privilege" in str(e).lower() or "0xd4" in str(e).lower():
+                    raise HTTPException(400, FAN_HELP_IDRAC9)
+                raise
+        if action == "fan_auto":
+            msg = await ipmi.fan_auto(host, user, pw)
+            poller.fan_state.pop(sid, None)
+            return msg
+        if action == "pcie_cooling":
+            return await ipmi.pcie_cooling_response(host, user, pw, bool(p.get("enabled")))
+        if action == "thermal":
+            await c.set_attributes(p["attributes"], "System.Embedded.1"); return "Thermal settings applied"
+        if action == "ipmi":
+            return await ipmi.run(host, user, pw, p["args"])
+        if action == "racadm":
+            cmd = p["command"].strip()
+            if not cmd.startswith("racadm"):
+                cmd = "racadm " + cmd
+            return await ssh.run(host, row["ssh_port"], user, pw, cmd)
+        if action == "media_insert":
+            await c.insert_media(p["url"]); return f"Virtual media mounted: {p['url']}"
+        if action == "media_eject":
+            await c.eject_media(); return "Virtual media ejected"
+        raise HTTPException(400, f"Unknown action {action}")
+    finally:
+        poller.wake()
+
+
+class ActionIn(BaseModel):
+    action: str
+    params: dict = {}
+
+
+@app.post("/api/servers/{sid}/action", dependencies=[Depends(require_auth)])
+async def server_action(sid: int, body: ActionIn):
+    row = get_row(sid)
+    try:
+        msg = await do_action(row, body.action, body.params)
+        db.audit(sid, body.action, json.dumps(body.params)[:300])
+        return {"ok": True, "output": msg}
+    except HTTPException as e:
+        db.audit(sid, body.action, e.detail, ok=False)
+        raise
+    except (RedfishError, ipmi.IPMIError, ssh.SSHError, KeyError, ValueError) as e:
+        db.audit(sid, body.action, str(e), ok=False)
+        raise HTTPException(400, str(e))
+
+
+class BulkIn(BaseModel):
+    ids: list[int]
+    action: str
+    params: dict = {}
+
+
+@app.post("/api/bulk", dependencies=[Depends(require_auth)])
+async def bulk(body: BulkIn):
+    async def one(sid):
+        row = poller.server_row(sid) or {"name": f"#{sid}"}
+        try:
+            row = get_row(sid)
+            out = await do_action(row, body.action, body.params)
+            db.audit(sid, "bulk:" + body.action, json.dumps(body.params)[:300])
+            return {"id": sid, "name": row["name"], "ok": True, "output": out}
+        except HTTPException as e:
+            return {"id": sid, "name": row["name"], "ok": False, "output": e.detail}
+        except Exception as e:
+            return {"id": sid, "name": row["name"], "ok": False, "output": str(e)}
+    return {"results": await asyncio.gather(*(one(i) for i in body.ids))}
+
+
+class RedfishIn(BaseModel):
+    method: str = "GET"
+    path: str
+    body: dict | None = None
+
+
+@app.post("/api/servers/{sid}/redfish", dependencies=[Depends(require_auth)])
+async def redfish_raw(sid: int, body: RedfishIn):
+    c = await poller.client_for(get_row(sid))
+    if body.method.upper() not in ("GET", "POST", "PATCH", "DELETE"):
+        raise HTTPException(400, "Bad method")
+    try:
+        r = await c.request(body.method.upper(), body.path, body.body if body.method.upper() != "GET" else None)
+        if body.method.upper() != "GET":
+            db.audit(sid, "redfish " + body.method.upper(), body.path)
+        return {"ok": True, "result": r}
+    except RedfishError as e:
+        return {"ok": False, "error": str(e), "result": e.body}
+
+
+@app.get("/api/servers/{sid}/logs", dependencies=[Depends(require_auth)])
+async def logs(sid: int, kind: str = "sel"):
+    c = await poller.client_for(get_row(sid))
+    try:
+        return await (c.lc_log(100) if kind == "lc" else c.sel(200))
+    except RedfishError as e:
+        raise HTTPException(400, str(e))
+
+
+_registry_cache: dict[int, dict] = {}
+
+
+@app.get("/api/servers/{sid}/thermal", dependencies=[Depends(require_auth)])
+async def thermal_settings(sid: int):
+    """Current iDRAC9 ThermalSettings.* attributes, with allowed values from the attribute registry."""
+    c = await poller.client_for(get_row(sid))
+    try:
+        attrs = await c.attributes("System.Embedded.1")
+    except RedfishError as e:
+        raise HTTPException(400, f"Thermal attributes not available (iDRAC9 needed): {e}")
+    cur = {k: v for k, v in attrs.items() if k.startswith("ThermalSettings.")}
+    meta = _registry_cache.get(sid)
+    if meta is None:
+        meta = {}
+        try:
+            reg = await c.get("/redfish/v1/Registries/ManagerAttributeRegistry")
+            uri = reg["Location"][0]["Uri"]
+            full = await c.get(uri)
+            for a in full.get("RegistryEntries", {}).get("Attributes", []):
+                name = a.get("AttributeName", "")
+                if "ThermalSettings" in name:
+                    key = f"ThermalSettings.1.{name.split('.')[-1]}" if "." in name else name
+                    meta[key] = {"label": a.get("DisplayName"), "type": a.get("Type"),
+                                 "readonly": a.get("ReadOnly"), "help": a.get("HelpText"),
+                                 "values": [v.get("ValueDisplayName") or v.get("ValueName")
+                                            for v in a.get("Value", [])],
+                                 "min": a.get("LowerBound"), "max": a.get("UpperBound")}
+        except Exception:
+            pass
+        _registry_cache[sid] = meta
+    return {"current": cur, "meta": meta}
+
+
+@app.get("/api/servers/{sid}/attributes", dependencies=[Depends(require_auth)])
+async def attributes(sid: int, which: str = "iDRAC.Embedded.1"):
+    c = await poller.client_for(get_row(sid))
+    try:
+        return await c.attributes(which)
+    except RedfishError as e:
+        raise HTTPException(400, str(e))
+
+
+class FanPolicyIn(BaseModel):
+    mode: str = "auto"            # auto | static | curve
+    percent: int = 30
+    curve: list[list[float]] = [[40, 15], [50, 20], [60, 30], [70, 50]]
+    failsafe_c: float = 80
+    min_pct: int = 5
+
+
+@app.put("/api/servers/{sid}/fan-policy", dependencies=[Depends(require_auth)])
+async def set_fan_policy(sid: int, body: FanPolicyIn):
+    row = get_row(sid)
+    if body.mode not in ("auto", "static", "curve"):
+        raise HTTPException(400, "mode must be auto, static or curve")
+    if body.failsafe_c > 95:
+        raise HTTPException(400, "Failsafe above 95°C is not allowed")
+    db.execute("UPDATE servers SET fan_policy=? WHERE id=?", (json.dumps(body.model_dump()), sid))
+    db.audit(sid, "fan_policy", body.model_dump_json())
+    await poller.poll_one(get_row(sid))
+    return {"ok": True, "state": poller.fan_state.get(sid)}
+
+
+# ---------------------------------------------------------------- screen
+@app.get("/api/servers/{sid}/screenshot", dependencies=[Depends(require_auth)])
+async def screenshot(sid: int):
+    c = await poller.client_for(get_row(sid))
+    try:
+        b64 = await c.screenshot_b64()
+    except RedfishError as e:
+        raise HTTPException(400, str(e))
+    data = base64.b64decode(b64)
+    mt = "image/png" if data[:4] == b"\x89PNG" else "image/jpeg"
+    return Response(data, media_type=mt, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/servers/{sid}/kvm-url", dependencies=[Depends(require_auth)])
+async def kvm_url(sid: int):
+    row = get_row(sid)
+    c = await poller.client_for(row)
+    try:
+        url = await c.kvm_launch_url()
+        db.audit(sid, "kvm_launch", "")
+        return {"url": url, "auto_login": True}
+    except Exception as e:
+        return {"url": f"{c.base}/console", "auto_login": False, "error": str(e)}
+
+
+@app.post("/api/servers/{sid}/vnc/enable", dependencies=[Depends(require_auth)])
+async def vnc_enable(sid: int):
+    """Turn on the iDRAC's built-in VNC server (Enterprise/Datacenter licence) so the hub can embed the screen."""
+    row = get_row(sid)
+    vpw = secrets.token_urlsafe(8)[:8]  # VNC passwords are max 8 chars
+    c = await poller.client_for(row)
+    attrs = {"VNCServer.1.Enable": "Enabled", "VNCServer.1.Password": vpw,
+             "VNCServer.1.Port": row["vnc_port"], "VNCServer.1.SSLEncryptionBitLength": "Disabled",
+             "VNCServer.1.Timeout": 3600}
+    how = "Redfish"
+    try:
+        await c.set_attributes(attrs, "iDRAC.Embedded.1")
+    except RedfishError as e1:
+        host, user, pw = poller.creds(row)
+        try:
+            for cmd in ("racadm set iDRAC.VNCServer.Enable 1",
+                        f"racadm set iDRAC.VNCServer.Password {shlex.quote(vpw)}",
+                        f"racadm set iDRAC.VNCServer.Port {int(row['vnc_port'])}",
+                        "racadm set iDRAC.VNCServer.SSLEncryptionBitLength 0",
+                        "racadm set iDRAC.VNCServer.Timeout 3600"):
+                out = await ssh.run(host, row["ssh_port"], user, pw, cmd)
+                if "ERROR" in out.upper() and "SSLEncryption" not in cmd:
+                    raise ssh.SSHError(out)
+            how = "racadm"
+        except ssh.SSHError as e2:
+            raise HTTPException(400, f"Could not enable VNC. Redfish: {e1}. racadm: {e2}. "
+                                     "(VNC server needs an Enterprise or Datacenter licence.)")
+    db.execute("UPDATE servers SET vnc_password_enc=? WHERE id=?", (encrypt(vpw), sid))
+    db.audit(sid, "vnc_enable", how)
+    return {"ok": True, "via": how}
+
+
+@app.get("/api/servers/{sid}/vnc", dependencies=[Depends(require_auth)])
+def vnc_info(sid: int):
+    row = get_row(sid)
+    return {"port": row["vnc_port"], "password": decrypt(row["vnc_password_enc"]) if row["vnc_password_enc"] else None,
+            "novnc": os.path.isdir(NOVNC)}
+
+
+@app.websocket("/ws/vnc/{sid}")
+async def vnc_ws(ws: WebSocket, sid: int):
+    """WebSocket <-> TCP bridge so noVNC in the browser can reach the iDRAC VNC server."""
+    if not _valid_token(ws.cookies.get(COOKIE)):
+        await ws.close(code=4401)
+        return
+    row = poller.server_row(sid)
+    if not row:
+        await ws.close(code=4404)
+        return
+    sub = "binary" if "binary" in ws.scope.get("subprotocols", []) else None
+    await ws.accept(subprotocol=sub)
+    try:
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(row["host"], row["vnc_port"]), 8)
+    except Exception as e:
+        await ws.close(code=4502, reason=f"Cannot reach VNC on {row['host']}:{row['vnc_port']}"[:120])
+        return
+    db.audit(sid, "vnc_session", "opened")
+
+    async def to_tcp():
+        while True:
+            msg = await ws.receive()
+            if msg["type"] == "websocket.disconnect":
+                break
+            data = msg.get("bytes") or (msg.get("text") or "").encode()
+            writer.write(data)
+            await writer.drain()
+
+    async def to_ws():
+        while True:
+            data = await reader.read(65536)
+            if not data:
+                break
+            await ws.send_bytes(data)
+
+    tasks = [asyncio.create_task(to_tcp()), asyncio.create_task(to_ws())]
+    await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    for t in tasks:
+        t.cancel()
+    writer.close()
+    try:
+        await ws.close()
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- discovery
+class ScanIn(BaseModel):
+    targets: str
+
+
+@app.get("/api/discovery/subnets", dependencies=[Depends(require_auth)])
+def subnets():
+    return discovery.local_subnets()
+
+
+@app.post("/api/discovery/scan", dependencies=[Depends(require_auth)])
+async def start_scan(body: ScanIn):
+    if discovery.state["running"]:
+        raise HTTPException(409, "Scan already running")
+    try:
+        discovery.expand(body.targets)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    # keep a reference: un-referenced asyncio tasks can be garbage-collected mid-run
+    app.state.scan_task = asyncio.create_task(discovery.scan(body.targets))
+    await asyncio.sleep(0.05)
+    return {"ok": True, "total": discovery.state["total"]}
+
+
+@app.get("/api/discovery/status", dependencies=[Depends(require_auth)])
+def scan_status():
+    known = {r["host"] for r in db.q("SELECT host FROM servers")}
+    st = dict(discovery.state)
+    st["results"] = [dict(r, saved=r["ip"] in known) for r in st["results"]]
+    return st
+
+
+# ---------------------------------------------------------------- settings / audit
+@app.get("/api/settings", dependencies=[Depends(require_auth)])
+def get_settings():
+    return {"poll_interval": int(db.get_setting("poll_interval", "30"))}
+
+
+@app.put("/api/settings", dependencies=[Depends(require_auth)])
+def put_settings(body: dict):
+    if "poll_interval" in body:
+        db.set_setting("poll_interval", max(10, min(3600, int(body["poll_interval"]))))
+    poller.wake()
+    return get_settings()
+
+
+@app.get("/api/audit", dependencies=[Depends(require_auth)])
+def audit_log(limit: int = 200):
+    return db.q("SELECT a.*, s.name FROM audit a LEFT JOIN servers s ON s.id=a.server_id "
+                "ORDER BY a.id DESC LIMIT ?", (limit,))
+
+
+# ---------------------------------------------------------------- pages
+@app.get("/")
+def index():
+    return _page("index.html")
+
+
+@app.get("/console/{sid}")
+def console_page(sid: int):
+    return _page("console.html")
+
+
+# ---------------------------------------------------------------- updates
+@app.get("/api/version")
+def version():
+    return {"current": updates.current(), "asset": updates.asset_version()}
+
+
+@app.get("/api/update", dependencies=[Depends(require_auth)])
+async def update_status(refresh: bool = False):
+    cur, lat = updates.current(), await updates.latest(force=refresh)
+    return {"current": cur, "latest": lat, "config": updates.config(),
+            "available": bool(lat.get("sha") and lat["sha"] != cur.get("sha")),
+            "windows": os.name == "nt", "auto": updates.auto_enabled() if os.name == "nt" else None,
+            "log": updates.log_tail()}
+
+
+@app.post("/api/update/run", dependencies=[Depends(require_auth)])
+def update_run():
+    try:
+        updates.run_now()
+    except RuntimeError as e:
+        raise HTTPException(400, str(e))
+    db.audit(None, "update", "started from web UI")
+    return {"ok": True}
+
+
+@app.post("/api/update/auto", dependencies=[Depends(require_auth)])
+def update_auto(body: dict):
+    try:
+        updates.set_auto(bool(body.get("enabled")))
+    except RuntimeError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True, "auto": updates.auto_enabled()}
+
+
+@app.exception_handler(RedfishError)
+async def rf_err(request, exc):
+    return JSONResponse({"detail": str(exc)}, status_code=400)

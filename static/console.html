@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Console · iDRAC Hub</title>
+<link rel="stylesheet" href="/static/style.css">
+<style>
+  body{display:flex;flex-direction:column;height:100vh;overflow:hidden}
+  .cbar{display:flex;gap:8px;align-items:center;padding:8px 12px;border-bottom:1px solid var(--line);background:#12161b;flex-wrap:wrap}
+  .cbar select{width:auto}
+  #screen{flex:1;background:#000;overflow:hidden}
+  #status{font-size:12px}
+</style>
+</head>
+<body>
+<div class="cbar">
+  <b id="title">Console</b><span class="muted" id="status">Connecting…</span><span style="flex:1"></span>
+  <select id="keys">
+    <option value="">Send keys…</option>
+    <option value="cad">Ctrl+Alt+Del</option><option value="f2">F2 (BIOS)</option><option value="f10">F10 (Lifecycle)</option>
+    <option value="f11">F11 (Boot menu)</option><option value="f12">F12 (PXE)</option><option value="esc">Esc</option>
+    <option value="cf1">Ctrl+Alt+F1</option><option value="cf2">Ctrl+Alt+F2</option><option value="cf7">Ctrl+Alt+F7</option>
+  </select>
+  <button id="paste" title="Type text from clipboard into the server">Type clipboard</button>
+  <select id="scale"><option value="fit">Fit</option><option value="real">1:1</option></select>
+  <label style="margin:0;display:flex;gap:4px;align-items:center;color:var(--text)"><input type="checkbox" id="vo" style="width:auto"> view only</label>
+  <button id="fs">Fullscreen</button><button id="re">Reconnect</button>
+</div>
+<div id="screen"></div>
+<script type="module">
+import RFB from "/novnc/core/rfb.js";
+import KeyTable from "/novnc/core/input/keysym.js";
+
+const id = location.pathname.split("/").pop();
+const $ = s => document.querySelector(s);
+let rfb;
+
+async function connect() {
+  const [srv, vnc] = await Promise.all([fetch(`/api/servers/${id}`).then(r => r.json()), fetch(`/api/servers/${id}/vnc`).then(r => r.json())]);
+  document.title = `${srv.server.name} · Console`;
+  $("#title").textContent = srv.server.name;
+  if (!vnc.password) { $("#status").textContent = "VNC not enabled yet — enable it on the Console tab."; return; }
+  $("#screen").innerHTML = "";
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  rfb = new RFB($("#screen"), `${proto}://${location.host}/ws/vnc/${id}`, {credentials: {password: vnc.password}, wsProtocols: ["binary"]});
+  rfb.scaleViewport = $("#scale").value === "fit";
+  rfb.viewOnly = $("#vo").checked;
+  rfb.focusOnClick = true;
+  rfb.addEventListener("connect", () => $("#status").textContent = "Connected");
+  rfb.addEventListener("disconnect", e => $("#status").textContent = e.detail.clean ? "Disconnected" : "Connection lost — check VNC is enabled, licence, and port reachable from the Hub");
+  rfb.addEventListener("securityfailure", e => $("#status").textContent = "VNC auth failed: " + (e.detail.reason || "") + " (re-enable VNC to reset the password)");
+  rfb.addEventListener("desktopname", e => $("#status").textContent = "Connected · " + e.detail.name);
+}
+
+const K = KeyTable;
+const combos = {
+  f2: [K.XK_F2], f10: [K.XK_F10], f11: [K.XK_F11], f12: [K.XK_F12], esc: [K.XK_Escape],
+  cf1: [K.XK_Control_L, K.XK_Alt_L, K.XK_F1], cf2: [K.XK_Control_L, K.XK_Alt_L, K.XK_F2], cf7: [K.XK_Control_L, K.XK_Alt_L, K.XK_F7],
+};
+$("#keys").onchange = e => {
+  const v = e.target.value; e.target.value = ""; if (!rfb || !v) return;
+  if (v === "cad") return rfb.sendCtrlAltDel();
+  const ks = combos[v]; ks.forEach(k => rfb.sendKey(k, null, true)); [...ks].reverse().forEach(k => rfb.sendKey(k, null, false));
+  rfb.focus();
+};
+$("#paste").onclick = async () => {
+  if (!rfb) return;
+  let text; try { text = await navigator.clipboard.readText(); } catch { text = prompt("Text to type into the server:"); }
+  if (!text) return;
+  for (const ch of text) {
+    const code = ch === "\n" ? K.XK_Return : ch.codePointAt(0) < 256 ? ch.codePointAt(0) : 0x01000000 + ch.codePointAt(0);
+    rfb.sendKey(code, null, true); rfb.sendKey(code, null, false);
+    await new Promise(r => setTimeout(r, 8));
+  }
+};
+$("#scale").onchange = () => rfb && (rfb.scaleViewport = $("#scale").value === "fit");
+$("#vo").onchange = () => rfb && (rfb.viewOnly = $("#vo").checked);
+$("#fs").onclick = () => document.documentElement.requestFullscreen?.();
+$("#re").onclick = () => { try { rfb?.disconnect(); } catch {} connect(); };
+connect();
+</script>
+</body>
+</html>
