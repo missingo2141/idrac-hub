@@ -351,8 +351,9 @@ function tabConsole(T, id, s, st, x) {
     <div class="panel"><h2>Remote control</h2>
       <p>Full keyboard and mouse control of the server's screen, right here in the Hub. The first time, the Hub turns on the iDRAC's built-in VNC server and sets it up for you.</p>
       <div class="row"><button class="primary" id="open" style="font-size:16px;padding:10px 18px">Open remote console</button>
-        <button id="repair" title="Resets the iDRAC's VNC settings and password">Repair</button></div>
-      <div id="licinfo" class="muted" style="margin-top:10px;font-size:13px"></div>
+        <button id="repair" title="Resets the iDRAC's VNC settings and password">Repair</button>
+        <button id="ccheck" title="Tests every step the console and preview need">Check console</button></div>
+      <div id="licinfo" class="muted" style="margin-top:10px;font-size:13px"></div><div id="ccreport"></div>
       <h3>Other ways in</h3>
       <div class="row"><button id="kvm">iDRAC's own console ↗</button><a href="https://${esc(s.host)}${s.port !== 443 ? ":" + s.port : ""}/" target="_blank" rel="noopener"><button>iDRAC web UI ↗</button></a></div>
       <p class="muted" style="font-size:12px">The iDRAC's own console logs you in automatically on iDRAC9 (firmware 4.x+); on older iDRACs it asks for the iDRAC login.</p>
@@ -382,6 +383,13 @@ function tabConsole(T, id, s, st, x) {
   const openConsole = repair => window.open(`/console/${id}${repair ? "?repair=1" : ""}`, `console${id}`, "width=1180,height=860");
   $("#open").onclick = () => openConsole(false);
   $("#repair").onclick = () => openConsole(true);
+  $("#ccheck").onclick = async () => {
+    $("#ccreport").innerHTML = `<p class="muted">Checking (SSH, licence, VNC settings, VNC login, preview — up to a minute)…</p>`;
+    try {
+      const r = await api("POST", `/api/servers/${id}/console/check`);
+      $("#ccreport").innerHTML = diagHtml(r.report) + `<p class="muted" style="font-size:12px">Fix the first ✗ and the rest usually follows. "Repair" resets the iDRAC's VNC settings.</p>`;
+    } catch (e) { $("#ccreport").innerHTML = `<div class="callout">${esc(e.message)}</div>`; }
+  };
   $("#kvm").onclick = async () => {
     const w = window.open("about:blank", "_blank");
     try { const r = await api("GET", `/api/servers/${id}/kvm-url`); w.location = r.url;

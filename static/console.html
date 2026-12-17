@@ -67,11 +67,20 @@ async function start(repair = false) {
     show(`<h2>${p.reason === "license" ? "Remote console isn't licensed on this iDRAC" : "Couldn't start the console"}</h2>
       <p style="white-space:pre-wrap">${esc(p.message)}</p>${p.steps ? `<p class="muted" style="font-size:12px">${p.steps.map(esc).join(" → ")}</p>` : ""}`,
       [{label: "Try again", primary: true, run: () => start(false)}, {label: "Repair", run: () => start(true)},
-       {label: "Open iDRAC web UI", run: () => window.open(webui, "_blank")}]);
+       {label: "Check console", run: runCheck}, {label: "Open iDRAC web UI", run: () => window.open(webui, "_blank")}]);
     status("Not connected"); return;
   }
   const vnc = await (await fetch(`/api/servers/${id}/vnc`)).json();
   connect(vnc.password);
+}
+
+async function runCheck() {
+  const box = document.createElement("div"); box.innerHTML = `<p class="muted">Checking every step (up to a minute)…</p>`;
+  $("#ovbox").appendChild(box);
+  try {
+    const r = await (await fetch(`/api/servers/${id}/console/check`, {method: "POST"})).json();
+    box.innerHTML = `<table style="margin-top:10px">${(r.report || []).map(x => `<tr><td style="color:${x.ok ? "var(--ok)" : "var(--crit)"}">${x.ok ? "✓" : "✗"}</td><td style="white-space:nowrap">${esc(x.step)}</td><td>${esc(x.detail)}</td></tr>`).join("")}</table>`;
+  } catch (e) { box.textContent = "Check failed: " + e.message; }
 }
 
 function connect(password) {
@@ -98,7 +107,8 @@ function connect(password) {
       setTimeout(() => connect(password), 2500 * retries); return;
     }
     show(`<h2>Disconnected</h2><p class="muted">${e.detail.clean ? "The iDRAC closed the session (another VNC viewer may have taken over, or it timed out)." : "Lost the connection to the iDRAC."}</p>`,
-      [{label: "Reconnect", primary: true, run: () => { retries = 0; start(false); }}, {label: "Repair", run: () => start(true)}]);
+      [{label: "Reconnect", primary: true, run: () => { retries = 0; start(false); }}, {label: "Repair", run: () => start(true)},
+       {label: "Check console", run: runCheck}]);
     status("Disconnected");
   });
 }

@@ -3,6 +3,24 @@ import asyncio
 
 import paramiko
 
+# iDRAC7 and older iDRAC8 firmware only speak SHA-1 era SSH (diffie-hellman-group14/group1-sha1,
+# ssh-rsa host keys, CBC ciphers). Newer paramiko leaves those out of its offer, so add back
+# whatever this paramiko still supports - after the modern ones, so modern iDRACs aren't affected.
+_LEGACY = {
+    "_preferred_kex": ("diffie-hellman-group14-sha256", "diffie-hellman-group-exchange-sha1",
+                       "diffie-hellman-group14-sha1", "diffie-hellman-group1-sha1"),
+    "_preferred_keys": ("ssh-rsa", "ssh-dss"),
+    "_preferred_ciphers": ("aes128-cbc", "aes256-cbc", "3des-cbc"),
+    "_preferred_macs": ("hmac-sha1", "hmac-md5"),
+}
+_SUPPORTED = {"_preferred_kex": "_kex_info", "_preferred_keys": "_key_info", "_preferred_ciphers": "_cipher_info",
+              "_preferred_macs": "_mac_info"}
+for _attr, _extra in _LEGACY.items():
+    _have = tuple(getattr(paramiko.Transport, _attr, ()))
+    _known = getattr(paramiko.Transport, _SUPPORTED[_attr], {}) or {}
+    setattr(paramiko.Transport, _attr, _have + tuple(a for a in _extra if a not in _have and a in _known))
+LEGACY_OK = "diffie-hellman-group14-sha1" in paramiko.Transport._preferred_kex
+
 
 class SSHError(Exception):
     pass
@@ -26,6 +44,13 @@ def _connect(host, port, user, password):
     except paramiko.AuthenticationException:
         client.close()
         raise SSHError("SSH login failed (check credentials / SSH enabled on iDRAC)")
+    except paramiko.SSHException as e:
+        client.close()
+        if "incompatible" in str(e).lower() or "no acceptable" in str(e).lower():
+            raise SSHError(f"SSH: this iDRAC only offers old encryption that this hub's SSH library refuses ({e}). "
+                           "Run Settings > Updates > Update now to get the compatible SSH library, or update the "
+                           "iDRAC firmware.")
+        raise SSHError(f"SSH error: {e}")
     except Exception as e:
         client.close()
         raise SSHError(f"SSH error: {e} (is SSH enabled on the iDRAC? iDRAC Settings > Network > Services)")
