@@ -25,6 +25,13 @@ HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", 
        "strict-transport-security", "content-security-policy", "x-frame-options"}
 
 _locale_cache: dict = {}
+from collections import deque
+trace: dict = {}       # sid -> recent requests/sockets, for "Console log"
+
+
+def log(sid, msg):
+    trace.setdefault(sid, deque(maxlen=300)).append(f"{time.strftime('%H:%M:%S')} {msg}")
+    print(f"[kvm {sid}] {msg}", flush=True)
 active: dict = {}      # sid -> number of open KVM sockets
 
 
@@ -41,6 +48,10 @@ def _shim(locale):
   window.open = function (url) {
     var t; try { t = new URL(url, location.href); } catch (e) { return realOpen.apply(window, arguments); }
     var isCertCheck = (t.pathname === "/" || t.pathname === "") && !/\\.html?$/i.test(t.pathname);
+    if (/\\/(index|login|start|default)\\.html?$/i.test(t.pathname)) {   // the iDRAC main UI: not here
+      console.log("[iDRAC Hub] viewer asked to open " + t.pathname + " - ignored");
+      return { closed: false, focus: function () {}, close: function () {}, postMessage: function () {}, location: { href: url }, document: {} };
+    }
     if (!isCertCheck) return realOpen.apply(window, arguments);
     var popup = { closed: false, location: { href: url }, focus: function () {}, close: function () { popup.closed = true; },
       postMessage: function () {
@@ -76,6 +87,7 @@ async def start(sid, row, creds, hub_host, hub_port):
             _locale_cache[sid] = lr.json().get("localeString", {})
         except Exception:
             _locale_cache[sid] = {}
+    log(sid, f"console start: aimSession={aim} vmPriv={vm} locale={len(_locale_cache.get(sid) or {})} strings")
     title = f"{row['name']}, User: {user}"
     q = (f"ipAddr={quote(hub_host)}&kvmPort={hub_port}&vmPriv={vm}&title={quote(title)}&lang=en"
          f"&aimSession={quote(str(aim))}&ST2={s.st2}&TokenName=ST1&TokenKey={s.st1}")
@@ -88,14 +100,15 @@ async def proxy_http(sid, row, creds, path_qs, method, body, req_headers):
     s = legacyweb.session(sid, host, row["port"], user, pw)
     fwd = {k: v for k, v in req_headers.items() if k.lower() in ("accept", "content-type", "x-requested-with")}
     fwd["Accept-Encoding"] = "gzip, deflate"   # iDRAC 8 only serves gzip-compressed static files
-    r = await s.request(method, path_qs, content=body or None, headers=fwd)
-    headers = {k: v for k, v in r.headers.items() if k.lower() not in HOP}
-    content = r.content
+    status, rh, content = await s.request_raw(method, path_qs, content=body or None, headers=fwd)
+    log(sid, f"{method} {path_qs[:140]} -> {status} {rh.get('content-type', '')} {len(content)}B"
+             f"{' enc=' + rh['content-encoding'] if rh.get('content-encoding') else ''}")
+    headers = {k: v for k, v in rh.items() if k.lower() not in HOP}
     if path_qs.split("?")[0].endswith("virtualconsolehtml5.html") and b"<head" in content[:4000].lower():
         shim = _shim(_locale_cache.get(sid, {})).encode()
         content = re.sub(rb"(<head[^>]*>)", lambda m: m.group(1) + shim, content, count=1, flags=re.I)
     headers["Cache-Control"] = "no-store"
-    return r.status_code, headers, content
+    return status, headers, content
 
 
 async def relay_ws(ws, sid, row, creds, path_qs):
@@ -120,10 +133,13 @@ async def relay_ws(ws, sid, row, creds, path_qs):
                            open_timeout=15, **kw)
         upstream = await asyncio.wait_for(conn, 20)
     except Exception as e:
+        log(sid, f"KVM socket {url} subprotocols={sub} FAILED: {e!r}")
         await ws.accept(subprotocol=sub[0] if sub else None)
         await ws.close(code=1011, reason=f"iDRAC KVM port 5900 unreachable: {e.__class__.__name__}"[:120])
         return
     await ws.accept(subprotocol=upstream.subprotocol)
+    log(sid, f"KVM socket {url} open (subprotocol {upstream.subprotocol})")
+    counts = {"up": 0, "down": 0}
     s.busy += 1
     active[sid] = active.get(sid, 0) + 1
     try:
@@ -136,9 +152,11 @@ async def relay_ws(ws, sid, row, creds, path_qs):
                     await upstream.send(msg["bytes"])
                 elif msg.get("text") is not None:
                     await upstream.send(msg["text"])
+                counts["up"] += 1
 
         async def down():
             async for m in upstream:
+                counts["down"] += 1
                 if isinstance(m, (bytes, bytearray)):
                     await ws.send_bytes(bytes(m))
                 else:
@@ -148,6 +166,8 @@ async def relay_ws(ws, sid, row, creds, path_qs):
         for t in tasks:
             t.cancel()
     finally:
+        log(sid, f"KVM socket closed: {counts['up']} msgs browser->iDRAC, {counts['down']} iDRAC->browser"
+                 f"{' (iDRAC closed: ' + str(getattr(upstream, 'close_code', '')) + ' ' + str(getattr(upstream, 'close_reason', '') or '') + ')' if getattr(upstream, 'close_code', None) else ''}")
         s.busy -= 1
         s.last = time.time()
         active[sid] = max(0, active.get(sid, 1) - 1)

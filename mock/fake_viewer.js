@@ -14,6 +14,7 @@ window.addEventListener("load", function () {
     ws.onmessage = function (m) { el.textContent = "KVM: " + (typeof m.data === "string" ? m.data : new TextDecoder().decode(m.data)); };
     ws.onerror = function () { el.textContent = "KVM socket error"; };
   });
+  window.open("index.html", "_blank");   // real viewer pops the main UI
   var pop = window.open("https://" + ip + ":" + port + "/", "certcheck");
   setTimeout(function () { pop.postMessage("check", "*"); }, 200);
 });

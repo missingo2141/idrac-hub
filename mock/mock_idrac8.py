@@ -58,7 +58,8 @@ async def handle(reader, writer):
                         status, out, extra = 200, open("/home/claude/idrac-hub/mock/fake_viewer.js", "rb").read(), {}
                     if status == 200 and gz and not path.startswith("/session"):
                         import gzip as _gz
-                        out = _gz.compress(out); extra = dict(extra, **{"Content-Encoding": "gzip"})
+                        out = _gz.compress(out)
+                        extra = dict(extra, **{"Content-Encoding": "deflate" if path.startswith("/js/") else "gzip"})  # iDRAC7 mislabels
                 elif path.startswith("/viewer.jnlp("):
                     authed = "-http-session-=s3ss10n" in hdrs.get("cookie", "")
                     if not authed or "ST1=aaa111" not in path:

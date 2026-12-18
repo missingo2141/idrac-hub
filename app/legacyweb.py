@@ -26,6 +26,29 @@ AUTH_ERRORS = {
 BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0"
 
 
+def _decode(raw, headers):
+    """Undo whatever compression the iDRAC really used, whatever its headers claim."""
+    import zlib
+    data = raw
+    for _ in range(3):   # some files come gzip'd twice
+        if data[:2] == b"\x1f\x8b":
+            try:
+                data = zlib.decompress(data, 16 + zlib.MAX_WBITS)
+                continue
+            except zlib.error:
+                break
+        enc = (headers.get("content-encoding") or "").lower()
+        if "deflate" in enc and data is raw:
+            for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
+                try:
+                    data = zlib.decompress(data, wbits)
+                    break
+                except zlib.error:
+                    pass
+        break
+    return data
+
+
 class LegacyError(Exception):
     pass
 
@@ -67,6 +90,29 @@ class _Session:
             r = await self.client.request(method, self.base + path, content=content, headers=dict(self._h(), **(headers or {})))
         self.last = time.time()
         return r
+
+    async def request_raw(self, method, path, content=None, headers=None):
+        """Like request(), but returns (status, headers, body) with the body decoded by us: iDRAC7/8 label
+        compression inconsistently (gzip files sent as 'deflate', double labels...), which breaks httpx."""
+        await self.ensure()
+        for attempt in range(2):
+            h = dict(self._h())
+            h.update(headers or {})
+            req = self.client.build_request(method, self.base + path, content=content, headers=h)
+            r = await self.client.send(req, stream=True)
+            try:
+                raw = b"".join([c async for c in r.aiter_raw()])
+            finally:
+                await r.aclose()
+            relogin = r.status_code in (401, 403) or (r.headers.get("content-type", "").startswith("text/xml")
+                                                      and b"<authResult>" in _decode(raw, r.headers)[:400])
+            if relogin and attempt == 0:
+                async with self.lock:
+                    await self._login()
+                continue
+            break
+        self.last = time.time()
+        return r.status_code, r.headers, _decode(raw, r.headers)
 
     async def _login(self):
         if self.client:

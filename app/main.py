@@ -1090,6 +1090,11 @@ def _hub_addr(request):
     return host, port
 
 
+@app.get("/api/servers/{sid}/kvm-log", dependencies=[Depends(require_auth)])
+def kvm_log(sid: int):
+    return {"lines": list(kvmproxy.trace.get(sid, []))}
+
+
 @app.get("/kvm/{sid}/launch", dependencies=[Depends(require_auth)])
 async def kvm_launch(sid: int, request: Request):
     row = get_row(sid)

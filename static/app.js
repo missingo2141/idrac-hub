@@ -355,7 +355,8 @@ function tabConsole(T, id, s, st, x) {
       ${legacy ? `
       <p>Opens <b>Dell's own HTML5 console</b> for this ${gen} in a window, already logged in - nothing to install or download. It runs through the Hub, so it works wherever the Hub does.</p>
       <div class="row"><button class="primary" id="h5" style="font-size:16px;padding:10px 18px">Open remote console</button></div>
-      <p class="muted" style="font-size:12px">Needs iDRAC firmware 2.30 or newer (this one: ${esc(fw)}). Full keyboard, mouse, Ctrl+Alt+Del and virtual media from Dell's toolbar.</p>
+      <p class="muted" style="font-size:12px">Needs iDRAC firmware 2.30 or newer (this one: ${esc(fw)}). Full keyboard, mouse, Ctrl+Alt+Del and virtual media from Dell's toolbar.
+        <a href="#" id="kvmlog">Console log</a> (what the console asked the iDRAC, for troubleshooting)</p><pre class="out" id="kvmlogout" hidden></pre>
       <details style="margin-top:6px"><summary class="muted">Prefer Dell's Java console? (downloads a launcher)</summary>
         <div class="row" style="margin:8px 0"><button id="java">Download Java launcher (.jnlp)</button>
           <button id="plugjava" title="If the launcher download fails, the iDRAC's console plug-in is probably set to HTML5">Switch iDRAC console to Java</button></div>
@@ -380,6 +381,10 @@ function tabConsole(T, id, s, st, x) {
       <div class="row"><input id="iso" placeholder="http://nas/isos/proxmox.iso  or  //share/path.iso" class="grow"><button id="mount">Mount</button><button id="eject">Eject</button></div>
       <p class="muted" style="font-size:12px">The iDRAC fetches the image itself from an HTTP/HTTPS/NFS/CIFS share.</p>
     </div></div>`;
+  const kl = $("#kvmlog"); if (kl) kl.onclick = async e => { e.preventDefault();
+    const r = await api("GET", `/api/servers/${id}/kvm-log`); const o = $("#kvmlogout"); o.hidden = false;
+    o.textContent = r.lines.length ? r.lines.join("\n") : "Nothing yet - open the console first.";
+    navigator.clipboard?.writeText(o.textContent).then(() => toast("Console log copied")).catch(() => {}); };
   const h5 = $("#h5"); if (h5) h5.onclick = () => window.open(`/kvm/${id}/launch`, `kvm${id}`, "width=1280,height=900");
   $("#java").onclick = async () => {
     const m = $("#javamsg"); if (m) m.innerHTML = `<p class="muted">Getting the launcher from the iDRAC…</p>`;
