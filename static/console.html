@@ -122,6 +122,14 @@ function connect(password) {
          {label: "Send Ctrl+Alt+Del", run: () => me.sendCtrlAltDel()},
          {label: "Close this message", run: hide}]);
     }, 7000);
+    setTimeout(() => {   // no picture after 90 s: let go, so the iDRAC's own console isn't left locked
+      if (me !== rfb || gotFrame) return;
+      wantClose = true; try { me.disconnect(); } catch {}
+      show(`<h2>No picture from the iDRAC's VNC server</h2><p>The Hub disconnected so the iDRAC's own Virtual Console isn't left locked.
+        On iDRAC7/8, use <b>Open Dell console (Java)</b> on the Console tab instead.</p>`,
+        [{label: "Try again", primary: true, run: () => { retries = 0; start(false); }}, {label: "Check console", run: runCheck}]);
+      status("Disconnected");
+    }, 90000);
   });
   me.addEventListener("desktopname", e => { if (me === rfb) status("Connected · " + e.detail.name); });
   me.addEventListener("securityfailure", () => {
@@ -169,7 +177,10 @@ $("#scale").onchange = () => rfb && (rfb.scaleViewport = $("#scale").value === "
 $("#vo").onchange = () => rfb && (rfb.viewOnly = $("#vo").checked);
 $("#fs").onclick = () => document.documentElement.requestFullscreen?.();
 $("#re").onclick = () => { retries = 0; start(false); };
-window.addEventListener("beforeunload", () => { wantClose = true; });
+// Always end the VNC session when this window closes - on iDRAC7/8 a lingering one locks the iDRAC's own console
+const release = () => { wantClose = true; try { rfb?.disconnect(); } catch {} };
+window.addEventListener("beforeunload", release);
+window.addEventListener("pagehide", release);
 start(new URLSearchParams(location.search).has("repair"));
 </script>
 </body>

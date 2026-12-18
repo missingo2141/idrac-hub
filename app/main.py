@@ -569,7 +569,7 @@ async def enable_vnc(row, current=None):
     c = await poller.client_for(row)
     attrs = {"VNCServer.1.Enable": "Enabled", "VNCServer.1.Password": vpw,
              "VNCServer.1.Port": row["vnc_port"], "VNCServer.1.SSLEncryptionBitLength": "Disabled",
-             "VNCServer.1.Timeout": 10800}
+             "VNCServer.1.Timeout": 300}
     how = "Redfish"
     try:
         await c.set_attributes(attrs, "iDRAC.Embedded.1")
@@ -588,8 +588,8 @@ async def enable_vnc(row, current=None):
                 cmds.append(f"racadm set iDRAC.VNCServer.Port {int(row['vnc_port'])}")
             if (current.get("ssl") or "").lower() not in ("0", "disabled"):
                 cmds.append("racadm set iDRAC.VNCServer.SSLEncryptionBitLength 0")
-            if not (current.get("timeout") or "").isdigit() or int(current["timeout"]) < 3600:
-                cmds.append("racadm set iDRAC.VNCServer.Timeout 10800")
+            if (current.get("timeout") or "") != "300":
+                cmds.append("racadm set iDRAC.VNCServer.Timeout 300")   # idle VNC sessions lock the iDRAC console
             cmds.append("racadm get iDRAC.VNCServer")
             out = await ssh.run_many(host, row["ssh_port"], user, pw, cmds, timeout=60)
             ssl_cmd = "racadm set iDRAC.VNCServer.SSLEncryptionBitLength 0"
@@ -802,6 +802,58 @@ async def _console_check(sid: int):
         add("Screen preview", False, "timed out", t)
     rep.append({"step": "Total", "ok": True, "detail": f"{round(time.time() - t0)} s", "ms": None})
     return {"report": rep, "host": row["host"], "name": row["name"]}
+
+
+@app.get("/api/servers/{sid}/console.jnlp", dependencies=[Depends(require_auth)])
+async def console_jnlp(sid: int):
+    """Dell's own Java console for iDRAC7/8, exactly what the iDRAC's 'Launch' button downloads."""
+    row = get_row(sid)
+    host, user, pw = poller.creds(row)
+    try:
+        text = await legacyweb.jnlp(sid, host, row["port"], user, pw, f"{row['name']} ({host})")
+    except legacyweb.LegacyError as e:
+        raise HTTPException(400, str(e))
+    db.audit(sid, "java_console", "launcher downloaded")
+    fname = re.sub(r"[^A-Za-z0-9_-]+", "-", row["name"]).strip("-") or "idrac"
+    return Response(text, media_type="application/x-java-jnlp-file",
+                    headers={"Content-Disposition": f'attachment; filename="{fname}-console.jnlp"',
+                             "Cache-Control": "no-store"})
+
+
+@app.post("/api/servers/{sid}/vnc/disable", dependencies=[Depends(require_auth)])
+async def vnc_disable(sid: int):
+    """Turn the iDRAC's VNC server off so its own Virtual Console is usable again."""
+    row = get_row(sid)
+    c = await poller.client_for(row)
+    try:
+        await c.set_attributes({"VNCServer.1.Enable": "Disabled"}, "iDRAC.Embedded.1")
+        how = "Redfish"
+    except RedfishError:
+        host, user, pw = poller.creds(row)
+        try:
+            out = await ssh.run(host, row["ssh_port"], user, pw, "racadm set iDRAC.VNCServer.Enable 0", timeout=60)
+        except (ssh.SSHError, asyncio.TimeoutError) as e:
+            raise HTTPException(400, f"Couldn't turn VNC off: {e}")
+        if "ERROR" in out.upper():
+            raise HTTPException(400, f"The iDRAC refused: {out}")
+        how = "racadm"
+    db.execute("UPDATE servers SET vnc_password_enc='' WHERE id=?", (sid,))
+    db.audit(sid, "vnc_disable", how)
+    return {"ok": True, "via": how}
+
+
+@app.post("/api/servers/{sid}/console/plugin-java", dependencies=[Depends(require_auth)])
+async def plugin_java(sid: int):
+    """Set the iDRAC7/8 virtual console plug-in to Java so the launcher can be downloaded."""
+    row = get_row(sid)
+    host, user, pw = poller.creds(row)
+    try:
+        out = await ssh.run(host, row["ssh_port"], user, pw, "racadm set iDRAC.VirtualConsole.PluginType 1", timeout=60)
+    except (ssh.SSHError, asyncio.TimeoutError) as e:
+        raise HTTPException(400, str(e))
+    if "ERROR" in out.upper():
+        raise HTTPException(400, out)
+    return {"ok": True}
 
 
 @app.get("/api/servers/{sid}/vnc", dependencies=[Depends(require_auth)])

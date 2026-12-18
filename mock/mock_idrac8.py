@@ -35,6 +35,16 @@ async def handle(reader, writer):
                            "<forwardUrl>index.html?ST1=aaa111,ST2=bbb222</forwardUrl></root>") if ok else \
                           "<?xml version='1.0' encoding='UTF-8'?><root><status>ok</status><authResult>1</authResult></root>"
                     status, out, extra = 200, xml.encode(), ({"Set-Cookie": "-http-session-=s3ss10n; path=/; secure; HttpOnly"} if ok else {})
+                elif path.startswith("/viewer.jnlp("):
+                    authed = "-http-session-=s3ss10n" in hdrs.get("cookie", "")
+                    if not authed or "ST1=aaa111" not in path:
+                        status, out, extra = 200, b"<html><body>Session expired</body></html>", {}
+                    else:
+                        status, out, extra = 200, (f'<?xml version="1.0" encoding="UTF-8"?><jnlp codebase="https://{LISTEN}:443" spec="1.0+">'
+                            '<information><title>Virtual Console Client</title><vendor>Dell Inc.</vendor></information>'
+                            '<application-desc main-class="com.avocent.idrac.kvm.Main"><argument>ip=' + LISTEN + '</argument>'
+                            '<argument>vm=1</argument><argument>user=1234567</argument><argument>passwd=7654321</argument>'
+                            '<argument>kmport=5900</argument><argument>vport=5900</argument></application-desc></jnlp>').encode(), {}
                 elif path.startswith("/data?get=consolepreview") or path.startswith("/capconsole/") or path == "/data/logout":
                     authed = "-http-session-=s3ss10n" in hdrs.get("cookie", "") and hdrs.get("st2") == "bbb222"
                     if path == "/data/logout":
@@ -64,7 +74,7 @@ async def handle(reader, writer):
             finally:
                 inflight -= 1
             short = 2 if path.endswith("/Sessions") and method == "POST" else 0  # the iDRAC8 bug
-            ctype = "image/png" if out[:4] == b"\x89PNG" else "text/xml" if out[:1] == b"<" else "application/json"
+            ctype = "image/png" if out[:4] == b"\x89PNG" else "application/x-java-jnlp-file" if b"<jnlp" in out[:200] else "text/xml" if out[:1] == b"<" else "application/json"
             resp = f"HTTP/1.1 {status} X\r\nContent-Type: {ctype}\r\nContent-Length: {len(out) - short}\r\n"
             resp += "".join(f"{k}: {v}\r\n" for k, v in extra.items()) + "\r\n"
             writer.write(resp.encode() + out)

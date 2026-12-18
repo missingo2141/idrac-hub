@@ -69,6 +69,8 @@ class _Session:
             raise LegacyError("iDRAC web login refused: " + AUTH_ERRORS.get(res.group(1), f"code {res.group(1)}"))
         m = re.search(r"ST2=([0-9a-fA-F]+)", r.text)
         self.st2 = m.group(1) if m else None
+        m1 = re.search(r"ST1=([0-9a-fA-F]+)", r.text)
+        self.st1 = m1.group(1) if m1 else None
         fwd = re.search(r"<forwardUrl>([^<]+)</forwardUrl>", r.text)
         self.index_url = None
         if fwd:   # open the page the login forwards to - that's what activates the web session
@@ -122,6 +124,32 @@ class _Session:
                     raise LegacyError(f"preview failed: {e.__class__.__name__}")
             raise LegacyError("preview failed")
 
+    async def jnlp(self, title):
+        """The Java console launcher the iDRAC's own 'Launch' button downloads (viewer.jnlp)."""
+        from urllib.parse import quote
+        async with self.lock:
+            for attempt in range(2):
+                if not self.client or time.time() - self.last > 240 or attempt:
+                    await self._login()
+                host = self.base.split("://", 1)[1]
+                param = f"{host.split(':')[0]}@0@{quote(title)}@{int(time.time() * 1000)}" + \
+                        (f"@ST1={self.st1}" if self.st1 else "")
+                try:
+                    r = await self.client.get(f"{self.base}/viewer.jnlp({param})", headers=self._h())
+                except httpx.HTTPError as e:
+                    if attempt == 0:
+                        continue
+                    raise LegacyError(f"couldn't download the console launcher: {e.__class__.__name__}")
+                text = r.text
+                if r.status_code == 200 and "<jnlp" in text:
+                    self.last = time.time()
+                    return text
+                if attempt == 0:
+                    continue
+                hint = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", text))[:160]
+                raise LegacyError(f"the iDRAC didn't hand out a Java launcher (HTTP {r.status_code}: {hint}). "
+                                  "Its console plug-in may be set to HTML5 - use 'Switch iDRAC console to Java'.")
+
     async def close(self):
         c, self.client = self.client, None
         if c:
@@ -142,6 +170,15 @@ async def screenshot(sid, host, port, user, password):
             await s.close()
         s = _sessions[sid] = _Session(host, port, user, password)
     return await s.screenshot()
+
+
+async def jnlp(sid, host, port, user, password, title):
+    s = _sessions.get(sid)
+    if not s or (s.user, s.password) != (user, password) or not s.base.endswith(host + ("" if port == 443 else f":{port}")):
+        if s:
+            await s.close()
+        s = _sessions[sid] = _Session(host, port, user, password)
+    return await s.jnlp(title)
 
 
 async def cleanup(max_idle=120):

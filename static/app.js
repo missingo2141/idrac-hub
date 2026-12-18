@@ -342,6 +342,9 @@ function drawChart(cv, H) {
 
 // ---- console
 function tabConsole(T, id, s, st, x) {
+  const fw = x.idrac_fw || "";
+  const legacy = /^[12]\./.test(fw);                     // iDRAC7 / iDRAC8 firmware is 1.x / 2.x
+  const gen = legacy ? (x.idrac_model && /12G/.test(x.idrac_model) ? "iDRAC7" : "iDRAC7/8") : fw ? "iDRAC9" : "iDRAC";
   T.innerHTML = `<div class="cols">
     <div class="panel"><div class="row"><h2 class="grow" style="margin:0">Screen preview</h2>
       <label style="margin:0;display:flex;gap:6px;align-items:center;color:var(--text)"><input type="checkbox" id="auto" style="width:auto"> auto-refresh</label>
@@ -349,18 +352,46 @@ function tabConsole(T, id, s, st, x) {
       <img class="shot" id="shot" alt="" style="margin-top:10px">
       <div class="muted" id="shotmsg" style="margin-top:6px;font-size:12px">Loading preview…</div></div>
     <div class="panel"><h2>Remote control</h2>
-      <p>Full keyboard and mouse control of the server's screen, right here in the Hub. The first time, the Hub turns on the iDRAC's built-in VNC server and sets it up for you.</p>
-      <div class="row"><button class="primary" id="open" style="font-size:16px;padding:10px 18px">Open remote console</button>
-        <button id="repair" title="Resets the iDRAC's VNC settings and password">Repair</button>
+      ${legacy ? `
+      <p>Opens <b>Dell's own console</b> for this ${gen} - the same one the iDRAC's <i>Launch</i> button starts - already logged in.</p>
+      <div class="row"><button class="primary" id="java" style="font-size:16px;padding:10px 18px">Open Dell console (Java)</button></div>
+      <details style="margin-top:10px"><summary>First time on this PC? (needs Java Web Start)</summary>
+        <ol style="font-size:13px;line-height:1.6">
+          <li>Install <a href="https://openwebstart.com/" target="_blank" rel="noopener">OpenWebStart</a> (free) once.</li>
+          <li>Click <b>Open Dell console (Java)</b> - a <span class="mono">.jnlp</span> file downloads. Open it (tick "always open files of this type" in your browser so next time it's one click).</li>
+          <li>Accept the Java security prompts for the iDRAC's certificate.</li>
+          <li>iDRAC7 says <i>"Network connection has dropped"</i>? Newer Java blocks the old encryption iDRAC7 uses: in OpenWebStart's Java folder, edit <span class="mono">conf/security/java.security</span> and remove <span class="mono">3DES_EDE_CBC</span> from <span class="mono">jdk.tls.disabledAlgorithms</span>.</li>
+        </ol></details>
+      <div id="javamsg"></div>` : `
+      <p>Opens the iDRAC's own HTML5 console in a new tab, logged in automatically.</p>
+      <div class="row"><button class="primary" id="kvm" style="font-size:16px;padding:10px 18px">Open iDRAC console ↗</button></div>`}
+      <h3>Console inside the Hub (VNC)</h3>
+      <p class="muted" style="font-size:13px">Runs in this browser with no Java, via the iDRAC's VNC server. ${legacy ? "On iDRAC7/8 an active VNC session locks out the iDRAC's own Virtual Console - turn VNC off when you're done." : ""}</p>
+      <div class="row"><button id="open">Open in the Hub</button><button id="repair" title="Resets the iDRAC's VNC settings and password">Repair</button>
+        <button id="vncoff" title="Turns the iDRAC's VNC server off, freeing its Virtual Console">Turn VNC off</button>
         <button id="ccheck" title="Tests every step the console and preview need">Check console</button></div>
       <div id="licinfo" class="muted" style="margin-top:10px;font-size:13px"></div><div id="ccreport"></div>
       <h3>Other ways in</h3>
-      <div class="row"><button id="kvm">iDRAC's own console ↗</button><a href="https://${esc(s.host)}${s.port !== 443 ? ":" + s.port : ""}/" target="_blank" rel="noopener"><button>iDRAC web UI ↗</button></a></div>
-      <p class="muted" style="font-size:12px">The iDRAC's own console logs you in automatically on iDRAC9 (firmware 4.x+); on older iDRACs it asks for the iDRAC login.</p>
+      <div class="row">${legacy ? `<button id="kvm">iDRAC console page ↗</button>` : `<button id="java">Java console (.jnlp)</button>`}<a href="https://${esc(s.host)}${s.port !== 443 ? ":" + s.port : ""}/" target="_blank" rel="noopener"><button>iDRAC web UI ↗</button></a>${legacy ? `<button id="plugjava" title="If the launcher download fails, the iDRAC's console plug-in is probably set to HTML5">Switch iDRAC console to Java</button>` : ""}</div>
       <h3>Virtual media</h3>
       <div class="row"><input id="iso" placeholder="http://nas/isos/proxmox.iso  or  //share/path.iso" class="grow"><button id="mount">Mount</button><button id="eject">Eject</button></div>
       <p class="muted" style="font-size:12px">The iDRAC fetches the image itself from an HTTP/HTTPS/NFS/CIFS share.</p>
     </div></div>`;
+  $("#java").onclick = async () => {
+    const m = $("#javamsg"); if (m) m.innerHTML = `<p class="muted">Getting the launcher from the iDRAC…</p>`;
+    const r = await fetch(`/api/servers/${id}/console.jnlp`);
+    if (!r.ok) { const j = await r.json().catch(() => ({})); (m ? (m.innerHTML = `<div class="callout">${esc(j.detail || r.statusText)}</div>`) : toast(j.detail, 1)); return; }
+    const blob = await r.blob(); const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob); a.download = (s.name || "idrac").replace(/[^A-Za-z0-9_-]+/g, "-") + "-console.jnlp";
+    document.body.appendChild(a); a.click(); a.remove();
+    if (m) m.innerHTML = `<p style="color:var(--ok);font-size:13px">✓ Launcher downloaded - open it to start the console. It works once; click again for a new session.</p>`;
+  };
+  const vo = $("#vncoff"); if (vo) vo.onclick = async () => {
+    try { await api("POST", `/api/servers/${id}/vnc/disable`); toast("VNC turned off - the iDRAC's own console is available again"); } catch (e) { toast(e.message, 1); }
+  };
+  const pj = $("#plugjava"); if (pj) pj.onclick = async () => {
+    try { await api("POST", `/api/servers/${id}/console/plugin-java`); toast("iDRAC console plug-in set to Java"); } catch (e) { toast(e.message, 1); }
+  };
   let it = null, busy = false;
   const load = async () => {
     const img = $("#shot"); if (!img || busy) return; busy = true;
