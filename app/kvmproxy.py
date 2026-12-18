@@ -29,23 +29,89 @@ from collections import deque
 trace: dict = {}       # sid -> recent requests/sockets, for "Console log"
 
 
+capture: dict = {}     # sid -> {"files": [...], "frames": [...], "browser": [...], "started": ts}
+TEXT_TYPES = ("html", "javascript", "json", "xml", "css", "text/plain", "ecmascript")
+_SECRET = re.compile(r"((?:ST1|ST2|TokenKey|aimSession|VCSID2?|passwd|password|user)=)[^&\s\"'<>]+", re.I)
+
+
+def redact(text):
+    return _SECRET.sub(r"\1<redacted>", text)
+
+
+def _cap(sid):
+    return capture.setdefault(sid, {"files": [], "frames": [], "browser": [], "started": time.time()})
+
+
 def log(sid, msg):
     trace.setdefault(sid, deque(maxlen=300)).append(f"{time.strftime('%H:%M:%S')} {msg}")
     print(f"[kvm {sid}] {msg}", flush=True)
 active: dict = {}      # sid -> number of open KVM sockets
 
 
+DIAG_JS = r"""<script>(function () {
+  // iDRAC Hub diagnostics: record what Dell's viewer does in the browser and send it to the Hub.
+  var q = [], url = location.pathname.replace(/[^/]*$/, "__hublog");
+  function send(type, msg) { try { q.push({ t: Date.now(), type: type, msg: String(msg).slice(0, 4000) }); } catch (e) {} }
+  function flush() { if (!q.length) return; var b = JSON.stringify(q.splice(0, q.length));
+    try { fetch(url, { method: "POST", body: b, keepalive: true, headers: { "Content-Type": "application/json" } }); } catch (e) {} }
+  setInterval(flush, 1000); window.addEventListener("pagehide", flush);
+  window.__hubLog = send;
+  send("page", location.pathname + " UA=" + navigator.userAgent);
+  window.addEventListener("error", function (e) {
+    if (e.target && e.target !== window && (e.target.src || e.target.href)) { send("resource-failed", e.target.tagName + " " + (e.target.src || e.target.href)); return; }
+    send("js-error", (e.message || e) + " @ " + (e.filename || "") + ":" + (e.lineno || "") + ":" + (e.colno || "") + (e.error && e.error.stack ? "\n" + e.error.stack : ""));
+  }, true);
+  window.addEventListener("unhandledrejection", function (e) { send("promise-rejected", e.reason && (e.reason.stack || e.reason)); });
+  ["log", "info", "warn", "error", "debug"].forEach(function (k) { var o = console[k]; console[k] = function () {
+    try { send("console." + k, Array.prototype.map.call(arguments, function (a) { try { return typeof a === "object" ? JSON.stringify(a) : String(a); } catch (e) { return String(a); } }).join(" ")); } catch (e) {}
+    return o.apply(console, arguments); }; });
+  var RealWS = window.WebSocket;
+  function HubWS(u, p) {
+    send("ws-create", u + " protocols=" + JSON.stringify(p));
+    var w = p === undefined ? new RealWS(u) : new RealWS(u, p), n = { in: 0, out: 0 };
+    w.addEventListener("open", function () { send("ws-open", u + " protocol=" + w.protocol); });
+    w.addEventListener("error", function () { send("ws-error", u + " readyState=" + w.readyState); });
+    w.addEventListener("close", function (e) { send("ws-close", u + " code=" + e.code + " reason=" + e.reason + " clean=" + e.wasClean + " msgs in/out=" + n.in + "/" + n.out); });
+    w.addEventListener("message", function () { n.in++; });
+    var s0 = w.send.bind(w); w.send = function (d) { n.out++; return s0(d); };
+    return w;
+  }
+  HubWS.prototype = RealWS.prototype; ["CONNECTING", "OPEN", "CLOSING", "CLOSED"].forEach(function (k) { HubWS[k] = RealWS[k]; });
+  window.WebSocket = HubWS;
+  window.addEventListener("message", function (e) { send("postMessage-received", e.origin + " " + (typeof e.data === "string" ? e.data : JSON.stringify(e.data)).slice(0, 300)); });
+  var realClose = window.close;
+  window.close = function () {
+    send("window-close", "the viewer tried to close this window\n" + (new Error().stack || "")); flush();
+    var d = document.createElement("div");
+    d.style.cssText = "position:fixed;top:40px;left:20px;right:20px;z-index:99999;background:#3a1d1d;color:#fff;padding:14px;font:14px sans-serif;border-radius:8px";
+    d.textContent = "Dell's viewer gave up and tried to close this window. The details were saved - use 'Download diagnostics' on the Hub's Console tab.";
+    (document.body || document.documentElement).appendChild(d);
+  };
+  var realOpen = window.open;
+  window.__hubRealOpen = realOpen;
+  window.open = function (u, n) { send("window-open", u + " name=" + n); return realOpen.apply(window, arguments); };
+  var XO = XMLHttpRequest.prototype.open, XS = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function (m, u) { this.__hub = m + " " + u; return XO.apply(this, arguments); };
+  XMLHttpRequest.prototype.send = function () { var x = this; x.addEventListener("loadend", function () {
+    if (x.status >= 400 || x.status === 0) send("xhr-failed", x.__hub + " -> " + x.status); }); return XS.apply(this, arguments); };
+  setTimeout(function () { send("snapshot-5s", "title=" + document.title + " text=" + (document.body ? document.body.innerText.slice(0, 500) : "")); }, 5000);
+  setTimeout(function () { var c = document.querySelectorAll("canvas"); send("snapshot-15s", "canvases=" + Array.prototype.map.call(c, function (x) { return x.width + "x" + x.height; }).join(",") + " text=" + (document.body ? document.body.innerText.slice(0, 500) : "")); }, 15000);
+})();</script>"""
+
+
 def _shim(locale):
     """Stand-ins for the iDRAC web UI that normally opens the viewer (adapted from Rust Drac)."""
-    return """<script>(function () {
+    return DIAG_JS + """<script>(function () {
   if (window.opener && window.opener.top && window.opener.top.localeObj) return;
   var main = { localeObj: %s, htmlViewerWindow: null, activeXWindow: null };
   main.top = main;
   try { Object.defineProperty(window, "opener", { value: main, configurable: true }); } catch (e) { window.opener = main; }
   // The viewer first opens https://<kvm host>:<kvm port>/ in a popup so the user can accept that port's
   // certificate, and waits for it to answer. The Hub's certificate is already accepted, so answer for it.
-  var realOpen = window.open;
+  var realOpen = window.__hubRealOpen || window.open;
+  var log = window.__hubLog || function () {};
   window.open = function (url) {
+    log("window-open", url);
     var t; try { t = new URL(url, location.href); } catch (e) { return realOpen.apply(window, arguments); }
     var isCertCheck = (t.pathname === "/" || t.pathname === "") && !/\\.html?$/i.test(t.pathname);
     if (/\\/(index|login|start|default)\\.html?$/i.test(t.pathname)) {   // the iDRAC main UI: not here
@@ -53,6 +119,7 @@ def _shim(locale):
       return { closed: false, focus: function () {}, close: function () {}, postMessage: function () {}, location: { href: url }, document: {} };
     }
     if (!isCertCheck) return realOpen.apply(window, arguments);
+    log("cert-check", "answered the viewer's certificate popup for " + t.origin);
     var popup = { closed: false, location: { href: url }, focus: function () {}, close: function () { popup.closed = true; },
       postMessage: function () {
         if (popup.answered) return; popup.answered = true;
@@ -87,7 +154,8 @@ async def start(sid, row, creds, hub_host, hub_port):
             _locale_cache[sid] = lr.json().get("localeString", {})
         except Exception:
             _locale_cache[sid] = {}
-    log(sid, f"console start: aimSession={aim} vmPriv={vm} locale={len(_locale_cache.get(sid) or {})} strings")
+    capture[sid] = {"files": [], "frames": [], "browser": [], "started": time.time()}
+    log(sid, f"console start: aimSession=<redacted> vmPriv={vm} locale={len(_locale_cache.get(sid) or {})} strings (aim={'set' if aim else 'empty'})")
     title = f"{row['name']}, User: {user}"
     q = (f"ipAddr={quote(hub_host)}&kvmPort={hub_port}&vmPriv={vm}&title={quote(title)}&lang=en"
          f"&aimSession={quote(str(aim))}&ST2={s.st2}&TokenName=ST1&TokenKey={s.st1}")
@@ -101,14 +169,68 @@ async def proxy_http(sid, row, creds, path_qs, method, body, req_headers):
     fwd = {k: v for k, v in req_headers.items() if k.lower() in ("accept", "content-type", "x-requested-with")}
     fwd["Accept-Encoding"] = "gzip, deflate"   # iDRAC 8 only serves gzip-compressed static files
     status, rh, content = await s.request_raw(method, path_qs, content=body or None, headers=fwd)
-    log(sid, f"{method} {path_qs[:140]} -> {status} {rh.get('content-type', '')} {len(content)}B"
-             f"{' enc=' + rh['content-encoding'] if rh.get('content-encoding') else ''}")
+    ct = rh.get("content-type", "")
+    log(sid, redact(f"{method} {path_qs[:160]} -> {status} {ct} {len(content)}B"
+                    f"{' enc=' + rh['content-encoding'] if rh.get('content-encoding') else ''}"))
+    cap = _cap(sid)
+    if len(cap["files"]) < 400:
+        keep = any(t in ct.lower() for t in TEXT_TYPES) or path_qs.split("?")[0].rsplit(".", 1)[-1].lower() in ("js", "html", "htm", "css", "json", "xml")
+        cap["files"].append({"t": time.time(), "method": method, "path": redact(path_qs), "status": status, "type": ct,
+                             "encoding": rh.get("content-encoding"), "size": len(content),
+                             "body": content if keep and len(content) < 3_000_000 else None})
     headers = {k: v for k, v in rh.items() if k.lower() not in HOP}
     if path_qs.split("?")[0].endswith("virtualconsolehtml5.html") and b"<head" in content[:4000].lower():
         shim = _shim(_locale_cache.get(sid, {})).encode()
         content = re.sub(rb"(<head[^>]*>)", lambda m: m.group(1) + shim, content, count=1, flags=re.I)
     headers["Cache-Control"] = "no-store"
     return status, headers, content
+
+
+def _frame(sid, direction, data):
+    b = data if isinstance(data, (bytes, bytearray)) else data.encode()
+    _cap(sid)["frames"].append({"t": time.time(), "dir": direction, "kind": "binary" if isinstance(data, (bytes, bytearray)) else "text",
+                                "size": len(b), "head": bytes(b[:96]).hex()})
+
+
+def browser_events(sid, events):
+    cap = _cap(sid)
+    for e in events[:200]:
+        msg = redact(str(e.get("msg", "")))
+        cap["browser"].append({"t": e.get("t"), "type": e.get("type"), "msg": msg})
+        if e.get("type") not in ("console.debug",):
+            log(sid, f"browser {e.get('type')}: {msg[:300]}")
+
+
+def bundle(sid, extra):
+    """Zip of everything about the last console attempt (secrets removed)."""
+    import io
+    import zipfile
+    cap = capture.get(sid) or {"files": [], "frames": [], "browser": []}
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("README.txt", "iDRAC Hub console diagnostics. Session tokens and passwords are redacted.\n"
+                                 "trace.txt - hub log; browser.json - what Dell's viewer did in the browser;\n"
+                                 "requests.json - every file the viewer loaded; files/ - the text files themselves;\n"
+                                 "kvm_frames.json - first frames of the KVM connection (sizes + first bytes).\n")
+        z.writestr("trace.txt", "\n".join(trace.get(sid, [])))
+        z.writestr("browser.json", json.dumps(cap["browser"], indent=1))
+        z.writestr("kvm_frames.json", json.dumps(cap["frames"], indent=1))
+        z.writestr("info.json", json.dumps(extra, indent=1, default=str))
+        reqs = []
+        for i, f in enumerate(cap["files"]):
+            name = None
+            if f.get("body") is not None:
+                base = re.sub(r"[^A-Za-z0-9._-]+", "_", f["path"].split("?")[0].strip("/"))[-80:] or "index"
+                name = f"files/{i:03d}_{base}"
+                body = f["body"]
+                try:
+                    body = redact(body.decode("utf-8")).encode()
+                except UnicodeDecodeError:
+                    pass
+                z.writestr(name, body)
+            reqs.append({k: v for k, v in f.items() if k != "body"} | {"saved_as": name})
+        z.writestr("requests.json", json.dumps(reqs, indent=1))
+    return buf.getvalue()
 
 
 async def relay_ws(ws, sid, row, creds, path_qs):
@@ -148,14 +270,18 @@ async def relay_ws(ws, sid, row, creds, path_qs):
                 msg = await ws.receive()
                 if msg["type"] == "websocket.disconnect":
                     break
-                if msg.get("bytes") is not None:
-                    await upstream.send(msg["bytes"])
-                elif msg.get("text") is not None:
-                    await upstream.send(msg["text"])
+                data = msg.get("bytes") if msg.get("bytes") is not None else msg.get("text")
+                if data is None:
+                    continue
+                if counts["up"] < 40:
+                    _frame(sid, "browser->iDRAC", data)
+                await upstream.send(data)
                 counts["up"] += 1
 
         async def down():
             async for m in upstream:
+                if counts["down"] < 40:
+                    _frame(sid, "iDRAC->browser", m)
                 counts["down"] += 1
                 if isinstance(m, (bytes, bytearray)):
                     await ws.send_bytes(bytes(m))

@@ -1126,7 +1126,28 @@ async def _kvm_http(sid, request: Request, path: str):
 
 @app.api_route("/kvm/{sid}/{path:path}", methods=["GET", "POST"], dependencies=[Depends(require_auth)])
 async def kvm_files(sid: int, path: str, request: Request):
+    if path == "__hublog":   # browser-side diagnostics from the injected script
+        try:
+            kvmproxy.browser_events(sid, json.loads(await request.body() or b"[]"))
+        except Exception:
+            pass
+        return Response(status_code=204)
     return await _kvm_http(sid, request, path)
+
+
+@app.get("/api/servers/{sid}/kvm-diagnostics.zip", dependencies=[Depends(require_auth)])
+def kvm_diagnostics(sid: int):
+    row = get_row(sid)
+    st = poller.status.get(sid) or {}
+    d = st.get("data") or {}
+    inv = (inventory.cached(sid) or {}).get("system", {})
+    extra = {"server": {"name": row["name"], "port": row["port"]}, "model": d.get("model"), "idrac_fw": d.get("idrac_fw"),
+             "idrac_model": d.get("idrac_model"), "inventory_system": inv, "hub": net.hub_info(),
+             "hub_version": updates.current(), "license": (inventory.cached(sid) or {}).get("license")}
+    data = kvmproxy.bundle(sid, extra)
+    fname = re.sub(r"[^A-Za-z0-9_-]+", "-", row["name"]).strip("-") or "idrac"
+    return Response(data, media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="console-diagnostics-{fname}.zip"'})
 
 
 @app.websocket("/")

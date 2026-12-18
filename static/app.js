@@ -356,7 +356,7 @@ function tabConsole(T, id, s, st, x) {
       <p>Opens <b>Dell's own HTML5 console</b> for this ${gen} in a window, already logged in - nothing to install or download. It runs through the Hub, so it works wherever the Hub does.</p>
       <div class="row"><button class="primary" id="h5" style="font-size:16px;padding:10px 18px">Open remote console</button></div>
       <p class="muted" style="font-size:12px">Needs iDRAC firmware 2.30 or newer (this one: ${esc(fw)}). Full keyboard, mouse, Ctrl+Alt+Del and virtual media from Dell's toolbar.
-        <a href="#" id="kvmlog">Console log</a> (what the console asked the iDRAC, for troubleshooting)</p><pre class="out" id="kvmlogout" hidden></pre>
+        Not working? Open the console once, wait ~20 s, then <a href="/api/servers/${id}/kvm-diagnostics.zip" download><b>Download diagnostics</b></a> and send that zip - it has everything needed to fix it (passwords and tokens removed). · <a href="#" id="kvmlog">Console log</a></p><pre class="out" id="kvmlogout" hidden></pre>
       <details style="margin-top:6px"><summary class="muted">Prefer Dell's Java console? (downloads a launcher)</summary>
         <div class="row" style="margin:8px 0"><button id="java">Download Java launcher (.jnlp)</button>
           <button id="plugjava" title="If the launcher download fails, the iDRAC's console plug-in is probably set to HTML5">Switch iDRAC console to Java</button></div>
