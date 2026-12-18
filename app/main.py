@@ -1103,14 +1103,21 @@ def kvm_log(sid: int):
 async def kvm_launch(sid: int, request: Request):
     row = get_row(sid)
     host, port = _hub_addr(request)
+    kvmproxy.log(sid, f"launch requested from {request.client.host if request.client else '?'} (hub address {host}:{port})")
     try:
         url = await kvmproxy.start(sid, row, poller.creds(row), host, port)
-    except legacyweb.LegacyError as e:
+    except Exception as e:
+        kvmproxy.log(sid, f"launch FAILED: {e!r}")
+        kvmproxy.save(sid)
+        if not isinstance(e, legacyweb.LegacyError):
+            e = legacyweb.LegacyError(net.describe(e))
         return HTMLResponse(f"""<!doctype html><meta charset=utf-8><link rel=stylesheet href="/static/style.css">
 <div class="center"><div class="panel" style="max-width:560px"><h2>Couldn't open the Dell console</h2>
 <p>{e}</p><p class="muted">The Hub uses the iDRAC's own HTML5 console (iDRAC7/8 firmware 2.30 or newer).</p>
 <p><a href="/console/{sid}">Try the VNC console instead</a></p></div></div>""", status_code=400)
     db.audit(sid, "html5_console", "opened through the Hub")
+    kvmproxy.log(sid, "launch OK - viewer page next")
+    kvmproxy.save(sid)
     resp = RedirectResponse(url, status_code=302)
     resp.set_cookie(KVM_COOKIE, str(sid), httponly=True, samesite="strict", secure=request.url.scheme == "https")
     return resp
@@ -1145,7 +1152,8 @@ def _diag_extra(sid, row):
     d = st.get("data") or {}
     return {"server": {"name": row["name"], "port": row["port"]}, "model": d.get("model"), "idrac_fw": d.get("idrac_fw"),
             "idrac_model": d.get("idrac_model"), "inventory_system": (inventory.cached(sid) or {}).get("system", {}),
-            "hub_version": updates.current(), "license": (inventory.cached(sid) or {}).get("license")}
+            "hub_version": updates.current(), "license": (inventory.cached(sid) or {}).get("license"),
+            "hub": net.hub_info()}
 
 
 @app.get("/api/servers/{sid}/kvm-diagnostics.txt", dependencies=[Depends(require_auth)])

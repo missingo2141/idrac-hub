@@ -49,6 +49,55 @@ def ensure_cert(crt, key):
     print(f"Generated self-signed certificate in {DATA}")
 
 
+def other_hubs():
+    """Other running copies of this hub (same install folder), excluding our own parent/children
+    (on Windows a venv's python.exe is a launcher that starts the real interpreter as a child)."""
+    try:
+        import psutil
+    except ImportError:
+        return []
+    me = psutil.Process()
+    family = {me.pid} | {p.pid for p in me.parents()} | {c.pid for c in me.children(recursive=True)}
+    here = os.path.normcase(os.path.abspath(os.path.join(HERE, "serve.py")))
+    found = []
+    for p in psutil.process_iter(["pid", "cmdline", "create_time"]):
+        try:
+            if p.info["pid"] in family or not p.info["cmdline"]:
+                continue
+            if any(os.path.normcase(os.path.abspath(a)) == here for a in p.info["cmdline"] if a.endswith("serve.py")):
+                found.append(p)
+        except Exception:
+            continue
+    return found
+
+
+def stop_other_hubs():
+    """Only one hub may run: two copies sharing the port split requests between them at random."""
+    old = other_hubs()
+    for p in old:
+        try:
+            print(f"Stopping another running copy of the hub (PID {p.pid})", flush=True)
+            p.kill()
+        except Exception as e:
+            print(f"  couldn't stop PID {p.pid}: {e}", flush=True)
+    if old:
+        import time
+        time.sleep(2)
+
+
+def exclusive_socket(host, port):
+    """Bind the port so nothing else can share it (Windows lets a second SO_REUSEADDR socket in)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if os.name == "nt":
+        sock.setsockopt(socket.SOL_SOCKET, getattr(socket, "SO_EXCLUSIVEADDRUSE", -5), 1)
+    else:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind((host, port))
+    sock.listen(2048)
+    sock.set_inheritable(True)
+    return sock
+
+
 def main():
     import argparse
     ap = argparse.ArgumentParser()
@@ -66,20 +115,24 @@ def main():
             os.replace(a.log, a.log + ".old")
         f = open(a.log, "a", buffering=1, encoding="utf-8")
         sys.stdout = sys.stderr = f
+    import time
     import uvicorn
+    stop_other_hubs()
+    os.environ["IDRAC_HUB_STARTED"] = str(time.time())
     host = os.environ.get("HOST", "0.0.0.0")
     if os.environ.get("HTTP_ONLY") == "1":
         port = int(os.environ.get("PORT", "8080"))
-        print(f"iDRAC Hub on http://{host}:{port}")
-        uvicorn.run("app.main:app", host=host, port=port, proxy_headers=True,
-                    access_log=not os.environ.get("IDRAC_HUB_LOG"))
+        print(f"iDRAC Hub on http://{host}:{port} (PID {os.getpid()})")
+        cfg = uvicorn.Config("app.main:app", proxy_headers=True, access_log=not os.environ.get("IDRAC_HUB_LOG"))
+        uvicorn.Server(cfg).run(sockets=[exclusive_socket(host, port)])
         return
     port = int(os.environ.get("PORT", "9443"))
     crt, key = os.path.join(DATA, "tls.crt"), os.path.join(DATA, "tls.key")
     ensure_cert(crt, key)
-    print(f"iDRAC Hub on https://{socket.gethostname()}:{port}")
-    uvicorn.run("app.main:app", host=host, port=port, ssl_certfile=crt, ssl_keyfile=key,
-                access_log=not os.environ.get("IDRAC_HUB_LOG"))
+    print(f"iDRAC Hub on https://{socket.gethostname()}:{port} (PID {os.getpid()})")
+    cfg = uvicorn.Config("app.main:app", ssl_certfile=crt, ssl_keyfile=key,
+                         access_log=not os.environ.get("IDRAC_HUB_LOG"))
+    uvicorn.Server(cfg).run(sockets=[exclusive_socket(host, port)])
 
 
 if __name__ == "__main__":

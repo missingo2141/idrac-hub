@@ -77,7 +77,20 @@ def hub_info():
                     ips.append(f"{iface}: {a.address}/{a.netmask}")
     except Exception:
         pass
-    return {"platform": platform.platform(), "python": sys.version.split()[0], "openssl": ssl.OPENSSL_VERSION,
+    others = []
+    try:
+        import psutil
+        me = psutil.Process()
+        fam = {me.pid} | {p.pid for p in me.parents()}
+        for p in psutil.process_iter(["pid", "cmdline", "create_time"]):
+            c = " ".join(p.info["cmdline"] or [])
+            if "serve.py" in c and p.info["pid"] not in fam:
+                others.append({"pid": p.info["pid"], "started": p.info["create_time"], "cmd": c[:200]})
+    except Exception:
+        pass
+    import os
+    return {"pid": os.getpid(), "started": os.environ.get("IDRAC_HUB_STARTED"), "other_hub_processes": others,
+            "platform": platform.platform(), "python": sys.version.split()[0], "openssl": ssl.OPENSSL_VERSION,
             "loop": _loop_name(), "interfaces": ips}
 
 

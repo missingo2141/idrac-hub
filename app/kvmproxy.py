@@ -91,7 +91,7 @@ def save(sid=None):
 def log(sid, msg):
     _cap(sid)
     _dirty.add(sid)
-    trace.setdefault(sid, deque(maxlen=300)).append(f"{time.strftime('%H:%M:%S')} {msg}")
+    trace.setdefault(sid, deque(maxlen=300)).append(f"{time.strftime('%H:%M:%S')} [pid {_os.getpid()}] {msg}")
     print(f"[kvm {sid}] {msg}", flush=True)
 active: dict = {}      # sid -> number of open KVM sockets
 
