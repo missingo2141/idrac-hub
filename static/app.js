@@ -428,7 +428,8 @@ function tabConsole(T, id, s, st, x) {
   $("#auto").onchange = e => { clearInterval(it); if (e.target.checked) { it = every(load, 8000); timer = it; } };
   api("GET", `/api/servers/${id}/inventory`).then(r => {
     const l = r.inventory?.license; const el = $("#licinfo"); if (!el || !l) return;
-    el.innerHTML = l.level ? (l.console === false ? `<div class="callout">Licence: <b>${esc(l.name)}</b>. Remote console needs an iDRAC Enterprise or Datacenter licence.</div>` :
+    el.innerHTML = l.expired ? `<div class="callout">Licence: <b>${esc(l.name)}</b> - <b>expired ${esc((l.expiry || "").slice(0, 10))}</b>. If the console stays blank, an expired trial is a likely reason; Dell's remote console needs a valid Enterprise licence.</div>` :
+      l.level ? (l.console === false ? `<div class="callout">Licence: <b>${esc(l.name)}</b>. Remote console needs an iDRAC Enterprise or Datacenter licence.</div>` :
       `Licence: <b>${esc(l.name)}</b> ✓`) : "";
   }).catch(() => {});
   const openConsole = repair => window.open(`/console/${id}${repair ? "?repair=1" : ""}`, `console${id}`, "width=1180,height=860");

@@ -30,6 +30,10 @@ async def lifespan(app):
     task = asyncio.create_task(poller.loop())
     yield
     task.cancel()
+    try:
+        kvmproxy.save()
+    except Exception:
+        pass
     for c in list(poller.clients.values()):
         await c.close()
 
@@ -1129,6 +1133,7 @@ async def kvm_files(sid: int, path: str, request: Request):
     if path == "__hublog":   # browser-side diagnostics from the injected script
         try:
             kvmproxy.browser_events(sid, json.loads(await request.body() or b"[]"))
+            kvmproxy.save(sid)
         except Exception:
             pass
         return Response(status_code=204)

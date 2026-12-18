@@ -214,6 +214,11 @@ async def loop():
             await legacyweb.cleanup()
         except Exception:
             pass
+        try:
+            from . import kvmproxy
+            kvmproxy.save()
+        except Exception as e:
+            print("capture save failed", e, flush=True)
         if _inv_task is None or _inv_task.done():
             _inv_task = asyncio.create_task(_inventory_refresher())
         interval = int(db.get_setting("poll_interval", "30"))

@@ -38,11 +38,59 @@ def redact(text):
     return _SECRET.sub(r"\1<redacted>", text)
 
 
+import base64 as _b64
+import os as _os
+
+
+def _cap_dir():
+    from .db import DATA_DIR
+    d = _os.path.join(DATA_DIR, "console_capture")
+    _os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _cap_path(sid):
+    return _os.path.join(_cap_dir(), f"{sid}.json")
+
+
 def _cap(sid):
-    return capture.setdefault(sid, {"files": [], "frames": [], "browser": [], "started": time.time()})
+    if sid not in capture:          # pick up a capture saved before a restart
+        try:
+            with open(_cap_path(sid)) as f:
+                c = json.load(f)
+            for x in c.get("files", []):
+                if x.get("body_b64") is not None:
+                    x["body"] = _b64.b64decode(x.pop("body_b64"))
+            capture[sid] = c
+            trace.setdefault(sid, deque(c.get("trace", []), maxlen=300))
+        except Exception:
+            capture[sid] = {"files": [], "frames": [], "browser": [], "started": time.time()}
+    return capture[sid]
+
+
+_dirty: set = set()
+
+
+def save(sid=None):
+    """Write captures to data/console_capture so they survive Hub restarts and updates."""
+    for k in ([sid] if sid is not None else list(_dirty)):
+        c = capture.get(k)
+        if not c:
+            continue
+        out = dict(c, trace=list(trace.get(k, [])),
+                   files=[{kk: vv for kk, vv in x.items() if kk != "body"} |
+                          ({"body_b64": _b64.b64encode(x["body"]).decode()} if x.get("body") is not None else {})
+                          for x in c["files"]])
+        tmp = _cap_path(k) + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(out, f)
+        _os.replace(tmp, _cap_path(k))
+        _dirty.discard(k)
 
 
 def log(sid, msg):
+    _cap(sid)
+    _dirty.add(sid)
     trace.setdefault(sid, deque(maxlen=300)).append(f"{time.strftime('%H:%M:%S')} {msg}")
     print(f"[kvm {sid}] {msg}", flush=True)
 active: dict = {}      # sid -> number of open KVM sockets
@@ -155,6 +203,7 @@ async def start(sid, row, creds, hub_host, hub_port):
         except Exception:
             _locale_cache[sid] = {}
     capture[sid] = {"files": [], "frames": [], "browser": [], "started": time.time()}
+    trace[sid] = deque(maxlen=300)
     log(sid, f"console start: aimSession=<redacted> vmPriv={vm} locale={len(_locale_cache.get(sid) or {})} strings (aim={'set' if aim else 'empty'})")
     title = f"{row['name']}, User: {user}"
     q = (f"ipAddr={quote(hub_host)}&kvmPort={hub_port}&vmPriv={vm}&title={quote(title)}&lang=en"
@@ -205,14 +254,17 @@ def bundle(sid, extra):
     """Zip of everything about the last console attempt (secrets removed)."""
     import io
     import zipfile
-    cap = capture.get(sid) or {"files": [], "frames": [], "browser": []}
+    save(sid) if sid in capture else None
+    cap = _cap(sid)
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("README.txt", "iDRAC Hub console diagnostics. Session tokens and passwords are redacted.\n"
                                  "trace.txt - hub log; browser.json - what Dell's viewer did in the browser;\n"
                                  "requests.json - every file the viewer loaded; files/ - the text files themselves;\n"
                                  "kvm_frames.json - first frames of the KVM connection (sizes + first bytes).\n")
-        z.writestr("trace.txt", "\n".join(trace.get(sid, [])))
+        lines = list(trace.get(sid, []))
+        z.writestr("trace.txt", "\n".join(lines) if lines else
+                   "NO CONSOLE ATTEMPT RECORDED for this server yet. Open the remote console first, wait ~20 s, then download again.")
         z.writestr("browser.json", json.dumps(cap["browser"], indent=1))
         z.writestr("kvm_frames.json", json.dumps(cap["frames"], indent=1))
         z.writestr("info.json", json.dumps(extra, indent=1, default=str))
@@ -235,7 +287,9 @@ def bundle(sid, extra):
 
 def summary_text(sid, extra):
     """Plain-text version of the diagnostics (no viewer files) to copy & paste."""
-    cap = capture.get(sid) or {"files": [], "frames": [], "browser": []}
+    cap = _cap(sid)
+    if not trace.get(sid):
+        return "NO CONSOLE ATTEMPT RECORDED for this server yet. Open the remote console first, wait ~20 s, then copy again."
     out = ["== iDRAC Hub console diagnostics ==", json.dumps(extra, default=str)[:1500], "", "== hub trace =="]
     out += list(trace.get(sid, []))[-120:]
     out += ["", "== browser (Dell viewer) =="]

@@ -171,7 +171,20 @@ def normalise(raw):
 
     # licence
     lic_txt = raw.get("license", "")
-    descs = re.findall(r"License Description\s*=\s*(.+)", lic_txt)
+    blocks = re.split(r"License #\d+", lic_txt)[1:]
+    lics = []
+    for b in blocks:
+        d = re.search(r"License Description\s*=\s*(.+)", b)
+        e = re.search(r"Expiration\s*=\s*(.+)", b)
+        st = re.search(r"Status\s*=\s*(.+)", b)
+        if d:
+            lics.append({"name": d.group(1).strip(), "expiry": e.group(1).strip() if e else None,
+                         "status": st.group(1).strip() if st else None})
+    def _expired(l):
+        m = re.match(r"(\d{4})-(\d{2})-(\d{2})", l.get("expiry") or "")
+        return bool(m) and time.strftime("%Y-%m-%d") > m.group(0)
+    best = sorted(lics, key=lambda l: (_expired(l), "evaluation" in l["name"].lower()))
+    descs = [l["name"] for l in best] or re.findall(r"License Description\s*=\s*(.+)", lic_txt)
     lic_name = descs[0].strip() if descs else None
     lic_level = None
     if lic_name:
@@ -181,7 +194,10 @@ def normalise(raw):
     license = {"name": lic_name, "level": lic_level,
                "console": None if lic_level is None else lic_level in ("Enterprise", "Datacenter") or
                ("blade" in (lic_name or "").lower()),
-               "expiry": (re.findall(r"Expiration\s*=\s*(.+)", lic_txt) or [None])[0]}
+               "expiry": (best[0]["expiry"] if lics else (re.findall(r"Expiration\s*=\s*(.+)", lic_txt) or [None])[0]),
+               "all": lics, "expired": bool(lics) and _expired(best[0])}
+    if license["expired"]:
+        license["console"] = None    # only an expired trial: may or may not still allow the console - warn, don't block
 
     # iDRAC network
     nic = parse_flat(raw.get("nic", ""))
