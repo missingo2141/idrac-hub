@@ -23,6 +23,9 @@ AUTH_ERRORS = {
 }
 
 
+BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0"
+
+
 class LegacyError(Exception):
     pass
 
@@ -43,11 +46,18 @@ class _Session:
     async def _login(self):
         if self.client:
             await self.close()
+        # Behave like the browser the iDRAC web UI expects. iDRAC8 answers 404 to requests without
+        # browser-style Accept / Accept-Encoding headers (the same quirk Spotify's 'moob' tool works around).
         self.client = httpx.AsyncClient(verify=SSL_CTX, trust_env=False, timeout=httpx.Timeout(25, connect=8),
                                         limits=httpx.Limits(max_keepalive_connections=0),
-                                        headers={"Connection": "close"})
+                                        headers={"Connection": "close", "User-Agent": BROWSER_UA,
+                                                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+                                                 "Accept-Language": "en-US,en;q=0.8",
+                                                 "Accept-Encoding": "gzip, deflate"})
         try:
-            r = await self.client.post(self.base + "/data/login", data={"user": self.user, "password": self.password})
+            await self.client.get(self.base + "/login.html")            # sets the initial cookies
+            r = await self.client.post(self.base + "/data/login", data={"user": self.user, "password": self.password},
+                                       headers={"Referer": self.base + "/login.html"})
         except httpx.HTTPError as e:
             raise LegacyError(f"iDRAC web login failed: {e.__class__.__name__}")
         if r.status_code == 404:
@@ -59,17 +69,32 @@ class _Session:
             raise LegacyError("iDRAC web login refused: " + AUTH_ERRORS.get(res.group(1), f"code {res.group(1)}"))
         m = re.search(r"ST2=([0-9a-fA-F]+)", r.text)
         self.st2 = m.group(1) if m else None
+        fwd = re.search(r"<forwardUrl>([^<]+)</forwardUrl>", r.text)
+        self.index_url = None
+        if fwd:   # open the page the login forwards to - that's what activates the web session
+            url = fwd.group(1).replace("defaultCred", "index")
+            self.index_url = self.base + "/" + url.lstrip("/")
+            try:
+                idx = await self.client.get(self.index_url)
+                if not self.st2:
+                    t = re.search(r'var TOKEN_VALUE = "([0-9a-fA-F]+)"', idx.text)
+                    self.st2 = t.group(1) if t else None
+            except httpx.HTTPError:
+                pass
         self.last = time.time()
 
     def _h(self):
-        return {"ST2": self.st2} if self.st2 else {}
+        h = {"ST2": self.st2} if self.st2 else {}
+        if getattr(self, "index_url", None):
+            h["Referer"] = self.index_url
+        return h
 
     async def screenshot(self):
         async with self.lock:
             for attempt in range(2):
                 if not self.client or time.time() - self.last > 240:
                     await self._login()
-                ts = int(time.time() * 1000)
+                ts = int(time.time())
                 try:
                     said, last = "", None
                     for mode in ("auto", "manual"):
@@ -79,7 +104,8 @@ class _Session:
                         said = re.sub(r"\s+", " ", r.text)[:120]
                         for i in range(5):
                             await asyncio.sleep(1.0 if i < 3 else 2.0)
-                            img = await self.client.get(f"{self.base}/capconsole/scapture0.png?{ts}", headers=self._h())
+                            img = await self.client.get(f"{self.base}/capconsole/scapture0.png?{int(time.time())}",
+                                                        headers=dict(self._h(), Accept="image/webp,image/*,*/*;q=0.8"))
                             if img.content[:4] == b"\x89PNG" or img.content[:3] == b"\xff\xd8\xff":
                                 self.last = time.time()
                                 return img.content

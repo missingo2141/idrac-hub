@@ -775,7 +775,16 @@ async def _console_check(sid: int):
         t = time.time()
         pr2 = await vnccheck.probe(row["host"], row["vnc_port"], vpw, want_frame=True, novnc_style=True)
         add("VNC: picture as the browser console asks", pr2["ok"], pr2["detail"], t)
-        if not pr["ok"] and not pr2["ok"]:
+        vc_active = 0
+        try:
+            vc_active = int(re.search(r"ActiveSessions\s*=\s*(\d+)", out.get("racadm get iDRAC.VirtualConsole", "")).group(1))
+        except Exception:
+            pass
+        if not pr["ok"] and not pr2["ok"] and vc_active:
+            add("Diagnosis", False, f"The iDRAC's own Virtual Console has {vc_active} session(s) open. On iDRAC7/8 the "
+                "VNC server and the Virtual Console share the video capture, so VNC gets no picture while it's open. "
+                "Close the iDRAC's Virtual Console window (or wait for it to time out) and try again.")
+        elif not pr["ok"] and not pr2["ok"]:
             add("Diagnosis", False, "The iDRAC's VNC server logs in fine but produces no video at all. That's the "
                 "iDRAC's video capture, not the Hub: restart the iDRAC (Power & boot > Restart iDRAC - the server "
                 "keeps running), wait ~3 minutes and try again. If the server's own screen is off/asleep, "
