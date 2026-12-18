@@ -22,7 +22,7 @@ A self-hosted web app for managing many Dell iDRACs from one screen.
   - Shows priority, release date and download links.
 - **Screen control**:
   1. A live screenshot preview (Redfish on iDRAC9, the web-UI preview on iDRAC7/8).
-  2. A one-click iDRAC HTML5 console that logs you in with a one-time session, so there's no password prompt.
+  2. **Dell's own HTML5 console in the browser, through the Hub.** On iDRAC7/8 (firmware 2.30+) the Hub logs in, serves Dell's viewer page and relays its KVM connection (port 5900), so nothing gets installed or downloaded and there's no login. On iDRAC9 it opens the iDRAC's console with a one-time session.
   3. An **embedded console inside the Hub**: one button. The Hub turns on and configures the iDRAC's VNC server by itself, checks it's answering, and resets it if the password is rejected. It also reconnects if the link drops, and tells you clearly if the iDRAC's licence doesn't include a console. It supports Ctrl+Alt+Del, F-keys and typing from the clipboard.
   4. Virtual media mount and eject by URL.
 - **Command line**: a racadm terminal (over SSH), an ipmitool terminal and a Redfish API explorer where links are clickable.
@@ -121,6 +121,10 @@ openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=mock -keyout /tmp/k -out /tm
 python3 -m uvicorn mock.mock_idrac:app --host 127.0.0.2 --port 443 --ssl-keyfile /tmp/k --ssl-certfile /tmp/c
 # add 127.0.0.2 with root / calvin
 ```
+
+## Credits
+
+The iDRAC7/8 HTML5 console relay follows the approach of [Rust Drac](https://github.com/karubits/rustdrac) by Karubits (MIT licence): the login, console session id, viewer URL and the stand-in for the iDRAC web UI window.
 
 ## Layout
 

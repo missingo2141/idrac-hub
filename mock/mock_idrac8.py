@@ -35,6 +35,30 @@ async def handle(reader, writer):
                            "<forwardUrl>index.html?ST1=aaa111,ST2=bbb222</forwardUrl></root>") if ok else \
                           "<?xml version='1.0' encoding='UTF-8'?><root><status>ok</status><authResult>1</authResult></root>"
                     status, out, extra = 200, xml.encode(), ({"Set-Cookie": "-http-session-=s3ss10n; path=/; secure; HttpOnly"} if ok else {})
+                elif path.startswith("/session?getSsnVar") or path.startswith("/locale/") or \
+                        path.startswith("/virtualconsolehtml5.html") or path.startswith("/js/") or path.startswith("/images/"):
+                    authed = "-http-session-=s3ss10n" in hdrs.get("cookie", "")
+                    gz = "gzip" in hdrs.get("accept-encoding", "")
+                    if not authed:
+                        status, out, extra = 401, b"<root><authResult>1</authResult></root>", {}
+                    elif path.startswith("/session"):
+                        status, out, extra = 200, b'{"getSsnVar":{"aimSession":"7","accessVirtualMedia":"1"}}', {}
+                    elif not gz and not path.startswith("/session"):
+                        status, out, extra = 404, b"<html>404</html>", {}     # iDRAC8 quirk
+                    elif path.startswith("/locale/"):
+                        status, out, extra = 200, b'{"localeString":{"vc_title":"Virtual Console (fake iDRAC8)"}}', {}
+                    elif path.startswith("/virtualconsolehtml5.html"):
+                        status, out, extra = 200, (b'<!doctype html><html><head><title>viewer</title><script src="js/viewer.js"></script></head>'
+                                                   b'<body><img src="/images/logo.png"><div id="s">loading</div></body></html>'), {}
+                    elif path.startswith("/images/"):
+                        import sys as _s; _s.path.insert(0, "/home/claude/idrac-hub")
+                        from mock.mock_idrac import _png
+                        status, out, extra = 200, _png(), {}
+                    else:
+                        status, out, extra = 200, open("/home/claude/idrac-hub/mock/fake_viewer.js", "rb").read(), {}
+                    if status == 200 and gz and not path.startswith("/session"):
+                        import gzip as _gz
+                        out = _gz.compress(out); extra = dict(extra, **{"Content-Encoding": "gzip"})
                 elif path.startswith("/viewer.jnlp("):
                     authed = "-http-session-=s3ss10n" in hdrs.get("cookie", "")
                     if not authed or "ST1=aaa111" not in path:
@@ -74,7 +98,7 @@ async def handle(reader, writer):
             finally:
                 inflight -= 1
             short = 2 if path.endswith("/Sessions") and method == "POST" else 0  # the iDRAC8 bug
-            ctype = "image/png" if out[:4] == b"\x89PNG" else "application/x-java-jnlp-file" if b"<jnlp" in out[:200] else "text/xml" if out[:1] == b"<" else "application/json"
+            ctype = "application/javascript" if path.startswith("/js/") else "text/html" if path.startswith("/virtualconsole") else "image/png" if path.startswith("/images/") or out[:4] == b"\x89PNG" else "application/x-java-jnlp-file" if b"<jnlp" in out[:200] else "text/xml" if out[:1] == b"<" else "application/json"
             resp = f"HTTP/1.1 {status} X\r\nContent-Type: {ctype}\r\nContent-Length: {len(out) - short}\r\n"
             resp += "".join(f"{k}: {v}\r\n" for k, v in extra.items()) + "\r\n"
             writer.write(resp.encode() + out)

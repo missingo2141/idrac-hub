@@ -353,9 +353,12 @@ function tabConsole(T, id, s, st, x) {
       <div class="muted" id="shotmsg" style="margin-top:6px;font-size:12px">Loading preview…</div></div>
     <div class="panel"><h2>Remote control</h2>
       ${legacy ? `
-      <p>Opens <b>Dell's own console</b> for this ${gen} - the same one the iDRAC's <i>Launch</i> button starts - already logged in.</p>
-      <div class="row"><button class="primary" id="java" style="font-size:16px;padding:10px 18px">Open Dell console (Java)</button></div>
-      <details style="margin-top:10px"><summary>First time on this PC? (needs Java Web Start)</summary>
+      <p>Opens <b>Dell's own HTML5 console</b> for this ${gen} in a window, already logged in - nothing to install or download. It runs through the Hub, so it works wherever the Hub does.</p>
+      <div class="row"><button class="primary" id="h5" style="font-size:16px;padding:10px 18px">Open remote console</button></div>
+      <p class="muted" style="font-size:12px">Needs iDRAC firmware 2.30 or newer (this one: ${esc(fw)}). Full keyboard, mouse, Ctrl+Alt+Del and virtual media from Dell's toolbar.</p>
+      <details style="margin-top:6px"><summary class="muted">Prefer Dell's Java console? (downloads a launcher)</summary>
+        <div class="row" style="margin:8px 0"><button id="java">Download Java launcher (.jnlp)</button>
+          <button id="plugjava" title="If the launcher download fails, the iDRAC's console plug-in is probably set to HTML5">Switch iDRAC console to Java</button></div>
         <ol style="font-size:13px;line-height:1.6">
           <li>Install <a href="https://openwebstart.com/" target="_blank" rel="noopener">OpenWebStart</a> (free) once.</li>
           <li>Click <b>Open Dell console (Java)</b> - a <span class="mono">.jnlp</span> file downloads. Open it (tick "always open files of this type" in your browser so next time it's one click).</li>
@@ -365,18 +368,19 @@ function tabConsole(T, id, s, st, x) {
       <div id="javamsg"></div>` : `
       <p>Opens the iDRAC's own HTML5 console in a new tab, logged in automatically.</p>
       <div class="row"><button class="primary" id="kvm" style="font-size:16px;padding:10px 18px">Open iDRAC console ↗</button></div>`}
-      <h3>Console inside the Hub (VNC)</h3>
+      <h3>${legacy ? "Fallback: " : ""}console via the iDRAC's VNC server</h3>
       <p class="muted" style="font-size:13px">Runs in this browser with no Java, via the iDRAC's VNC server. ${legacy ? "On iDRAC7/8 an active VNC session locks out the iDRAC's own Virtual Console - turn VNC off when you're done." : ""}</p>
       <div class="row"><button id="open">Open in the Hub</button><button id="repair" title="Resets the iDRAC's VNC settings and password">Repair</button>
         <button id="vncoff" title="Turns the iDRAC's VNC server off, freeing its Virtual Console">Turn VNC off</button>
         <button id="ccheck" title="Tests every step the console and preview need">Check console</button></div>
       <div id="licinfo" class="muted" style="margin-top:10px;font-size:13px"></div><div id="ccreport"></div>
       <h3>Other ways in</h3>
-      <div class="row">${legacy ? `<button id="kvm">iDRAC console page ↗</button>` : `<button id="java">Java console (.jnlp)</button>`}<a href="https://${esc(s.host)}${s.port !== 443 ? ":" + s.port : ""}/" target="_blank" rel="noopener"><button>iDRAC web UI ↗</button></a>${legacy ? `<button id="plugjava" title="If the launcher download fails, the iDRAC's console plug-in is probably set to HTML5">Switch iDRAC console to Java</button>` : ""}</div>
+      <div class="row">${legacy ? `<button id="kvm">iDRAC console page ↗</button>` : `<button id="java">Java console (.jnlp)</button>`}<a href="https://${esc(s.host)}${s.port !== 443 ? ":" + s.port : ""}/" target="_blank" rel="noopener"><button>iDRAC web UI ↗</button></a></div>
       <h3>Virtual media</h3>
       <div class="row"><input id="iso" placeholder="http://nas/isos/proxmox.iso  or  //share/path.iso" class="grow"><button id="mount">Mount</button><button id="eject">Eject</button></div>
       <p class="muted" style="font-size:12px">The iDRAC fetches the image itself from an HTTP/HTTPS/NFS/CIFS share.</p>
     </div></div>`;
+  const h5 = $("#h5"); if (h5) h5.onclick = () => window.open(`/kvm/${id}/launch`, `kvm${id}`, "width=1280,height=900");
   $("#java").onclick = async () => {
     const m = $("#javamsg"); if (m) m.innerHTML = `<p class="muted">Getting the launcher from the iDRAC…</p>`;
     const r = await fetch(`/api/servers/${id}/console.jnlp`);

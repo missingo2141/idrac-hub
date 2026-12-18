@@ -41,7 +41,32 @@ class _Session:
         self.client = None
         self.st2 = None
         self.last = 0
+        self.busy = 0          # open KVM consoles using this web session (don't log it out under them)
         self.lock = asyncio.Lock()
+
+    async def ensure(self):
+        """Logged-in web session (re-login when old)."""
+        async with self.lock:
+            if not self.client or time.time() - self.last > 240:
+                await self._login()
+            self.last = time.time()
+
+    def cookie(self):
+        return "; ".join(f"{k}={v}" for k, v in self.client.cookies.items()) if self.client else ""
+
+    async def request(self, method, path, content=None, headers=None):
+        """Raw request to the iDRAC web server with this session's cookie + ST2 token."""
+        await self.ensure()
+        h = dict(self._h())
+        h.update(headers or {})
+        r = await self.client.request(method, self.base + path, content=content, headers=h)
+        if r.status_code in (401, 403) or (r.headers.get("content-type", "").startswith("text/xml")
+                                           and "<authResult>" in r.text[:400]):
+            async with self.lock:
+                await self._login()
+            r = await self.client.request(method, self.base + path, content=content, headers=dict(self._h(), **(headers or {})))
+        self.last = time.time()
+        return r
 
     async def _login(self):
         if self.client:
@@ -181,7 +206,14 @@ async def jnlp(sid, host, port, user, password, title):
     return await s.jnlp(title)
 
 
+def session(sid, host, port, user, password):
+    s = _sessions.get(sid)
+    if not s or (s.user, s.password) != (user, password) or not s.base.endswith(host + ("" if port == 443 else f":{port}")):
+        s = _sessions[sid] = _Session(host, port, user, password)
+    return s
+
+
 async def cleanup(max_idle=120):
     for sid, s in list(_sessions.items()):
-        if s.client and time.time() - s.last > max_idle and not s.lock.locked():
+        if s.client and time.time() - s.last > max_idle and not s.lock.locked() and not s.busy:
             await s.close()

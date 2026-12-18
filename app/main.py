@@ -10,11 +10,11 @@ import time
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, WebSocket
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, discovery, firmware, inventory, ipmi, legacyweb, net, poller, ssh, updates, vnccheck
+from . import db, discovery, firmware, inventory, ipmi, kvmproxy, legacyweb, net, poller, ssh, updates, vnccheck
 from .crypto import decrypt, encrypt, hash_password, verify_password
 from .redfish import RedfishClient, RedfishError
 
@@ -1078,3 +1078,85 @@ def update_auto(body: dict):
 @app.exception_handler(RedfishError)
 async def rf_err(request, exc):
     return JSONResponse({"detail": str(exc)}, status_code=400)
+
+
+# ---------------------------------------------------------------- Dell HTML5 console (iDRAC7/8) through the Hub
+KVM_COOKIE = "hub_kvm"
+
+
+def _hub_addr(request):
+    host = request.url.hostname or "localhost"
+    port = request.url.port or (443 if request.url.scheme == "https" else 80)
+    return host, port
+
+
+@app.get("/kvm/{sid}/launch", dependencies=[Depends(require_auth)])
+async def kvm_launch(sid: int, request: Request):
+    row = get_row(sid)
+    host, port = _hub_addr(request)
+    try:
+        url = await kvmproxy.start(sid, row, poller.creds(row), host, port)
+    except legacyweb.LegacyError as e:
+        return HTMLResponse(f"""<!doctype html><meta charset=utf-8><link rel=stylesheet href="/static/style.css">
+<div class="center"><div class="panel" style="max-width:560px"><h2>Couldn't open the Dell console</h2>
+<p>{e}</p><p class="muted">The Hub uses the iDRAC's own HTML5 console (iDRAC7/8 firmware 2.30 or newer).</p>
+<p><a href="/console/{sid}">Try the VNC console instead</a></p></div></div>""", status_code=400)
+    db.audit(sid, "html5_console", "opened through the Hub")
+    resp = RedirectResponse(url, status_code=302)
+    resp.set_cookie(KVM_COOKIE, str(sid), httponly=True, samesite="strict", secure=request.url.scheme == "https")
+    return resp
+
+
+async def _kvm_http(sid, request: Request, path: str):
+    row = get_row(sid)
+    qs = request.url.query
+    body = await request.body() if request.method in ("POST", "PUT") else None
+    try:
+        status_code, headers, content = await kvmproxy.proxy_http(
+            sid, row, poller.creds(row), "/" + path + (f"?{qs}" if qs else ""), request.method, body, dict(request.headers))
+    except Exception as e:
+        return Response(f"iDRAC unreachable: {net.describe(e)}", status_code=502)
+    return Response(content, status_code=status_code, headers=headers)
+
+
+@app.api_route("/kvm/{sid}/{path:path}", methods=["GET", "POST"], dependencies=[Depends(require_auth)])
+async def kvm_files(sid: int, path: str, request: Request):
+    return await _kvm_http(sid, request, path)
+
+
+@app.websocket("/")
+async def kvm_ws_root(ws: WebSocket):
+    await _kvm_ws(ws)
+
+
+@app.websocket("/{path:path}")
+async def kvm_ws_any(ws: WebSocket, path: str):
+    await _kvm_ws(ws)
+
+
+async def _kvm_ws(ws: WebSocket):
+    """The Dell viewer's KVM socket: it was told the KVM is on the Hub, so relay it to the iDRAC's :5900."""
+    if not _valid_token(ws.cookies.get(COOKIE)):
+        await ws.close(code=4401)
+        return
+    try:
+        sid = int(ws.cookies.get(KVM_COOKIE, ""))
+    except ValueError:
+        await ws.close(code=4404)
+        return
+    row = poller.server_row(sid)
+    if not row:
+        await ws.close(code=4404)
+        return
+    qs = ws.scope.get("query_string", b"").decode()
+    await kvmproxy.relay_ws(ws, sid, row, poller.creds(row), ws.scope.get("path", "/") + (f"?{qs}" if qs else ""))
+
+
+@app.api_route("/{path:path}", methods=["GET", "POST"], include_in_schema=False)
+async def kvm_fallback(path: str, request: Request):
+    """Files the Dell viewer asks for by absolute path (/js/..., /images/...) while a console is open."""
+    sid = request.cookies.get(KVM_COOKIE)
+    if sid and sid.isdigit() and _valid_token(request.cookies.get(COOKIE)) and poller.server_row(int(sid)) \
+            and not path.startswith(("api/", "static/", "novnc/", "ws/")):
+        return await _kvm_http(int(sid), request, path)
+    raise HTTPException(404, "Not found")
