@@ -1135,6 +1135,20 @@ async def kvm_files(sid: int, path: str, request: Request):
     return await _kvm_http(sid, request, path)
 
 
+def _diag_extra(sid, row):
+    st = poller.status.get(sid) or {}
+    d = st.get("data") or {}
+    return {"server": {"name": row["name"], "port": row["port"]}, "model": d.get("model"), "idrac_fw": d.get("idrac_fw"),
+            "idrac_model": d.get("idrac_model"), "inventory_system": (inventory.cached(sid) or {}).get("system", {}),
+            "hub_version": updates.current(), "license": (inventory.cached(sid) or {}).get("license")}
+
+
+@app.get("/api/servers/{sid}/kvm-diagnostics.txt", dependencies=[Depends(require_auth)])
+def kvm_diagnostics_text(sid: int):
+    row = get_row(sid)
+    return Response(kvmproxy.summary_text(sid, _diag_extra(sid, row)), media_type="text/plain; charset=utf-8")
+
+
 @app.get("/api/servers/{sid}/kvm-diagnostics.zip", dependencies=[Depends(require_auth)])
 def kvm_diagnostics(sid: int):
     row = get_row(sid)

@@ -233,6 +233,19 @@ def bundle(sid, extra):
     return buf.getvalue()
 
 
+def summary_text(sid, extra):
+    """Plain-text version of the diagnostics (no viewer files) to copy & paste."""
+    cap = capture.get(sid) or {"files": [], "frames": [], "browser": []}
+    out = ["== iDRAC Hub console diagnostics ==", json.dumps(extra, default=str)[:1500], "", "== hub trace =="]
+    out += list(trace.get(sid, []))[-120:]
+    out += ["", "== browser (Dell viewer) =="]
+    out += [f"{time.strftime('%H:%M:%S', time.localtime((e.get('t') or 0) / 1000))} {e.get('type')}: {e.get('msg', '')[:600]}"
+            for e in cap["browser"][-150:]]
+    out += ["", "== KVM frames (first bytes) =="]
+    out += [f"{f['dir']} {f['kind']} {f['size']}B {f['head'][:64]}" for f in cap["frames"][:30]]
+    return "\n".join(out)
+
+
 async def relay_ws(ws, sid, row, creds, path_qs):
     """Browser WebSocket <-> wss://<idrac>:5900 (the iDRAC 7/8 KVM)."""
     try:

@@ -356,7 +356,7 @@ function tabConsole(T, id, s, st, x) {
       <p>Opens <b>Dell's own HTML5 console</b> for this ${gen} in a window, already logged in - nothing to install or download. It runs through the Hub, so it works wherever the Hub does.</p>
       <div class="row"><button class="primary" id="h5" style="font-size:16px;padding:10px 18px">Open remote console</button></div>
       <p class="muted" style="font-size:12px">Needs iDRAC firmware 2.30 or newer (this one: ${esc(fw)}). Full keyboard, mouse, Ctrl+Alt+Del and virtual media from Dell's toolbar.
-        Not working? Open the console once, wait ~20 s, then <a href="/api/servers/${id}/kvm-diagnostics.zip" download><b>Download diagnostics</b></a> and send that zip - it has everything needed to fix it (passwords and tokens removed). · <a href="#" id="kvmlog">Console log</a></p><pre class="out" id="kvmlogout" hidden></pre>
+        Not working? Open the console once, wait ~20 s, then <a href="#" id="kvmdiag"><b>Download diagnostics</b></a> and send that zip - it has everything needed to fix it (passwords and tokens removed). Can't download? <a href="#" id="kvmlog">Copy diagnostics as text</a></p><pre class="out" id="kvmlogout" hidden></pre>
       <details style="margin-top:6px"><summary class="muted">Prefer Dell's Java console? (downloads a launcher)</summary>
         <div class="row" style="margin:8px 0"><button id="java">Download Java launcher (.jnlp)</button>
           <button id="plugjava" title="If the launcher download fails, the iDRAC's console plug-in is probably set to HTML5">Switch iDRAC console to Java</button></div>
@@ -382,9 +382,20 @@ function tabConsole(T, id, s, st, x) {
       <p class="muted" style="font-size:12px">The iDRAC fetches the image itself from an HTTP/HTTPS/NFS/CIFS share.</p>
     </div></div>`;
   const kl = $("#kvmlog"); if (kl) kl.onclick = async e => { e.preventDefault();
-    const r = await api("GET", `/api/servers/${id}/kvm-log`); const o = $("#kvmlogout"); o.hidden = false;
-    o.textContent = r.lines.length ? r.lines.join("\n") : "Nothing yet - open the console first.";
-    navigator.clipboard?.writeText(o.textContent).then(() => toast("Console log copied")).catch(() => {}); };
+    const r = await fetch(`/api/servers/${id}/kvm-diagnostics.txt`); const o = $("#kvmlogout"); o.hidden = false;
+    o.textContent = r.ok ? await r.text() : "Couldn't get diagnostics: HTTP " + r.status;
+    try { await navigator.clipboard.writeText(o.textContent); toast("Diagnostics copied - paste them in the chat"); }
+    catch { toast("Select the text below and copy it (Ctrl+A in the box, Ctrl+C)"); } };
+  // Chrome won't save a plain download from a site with an untrusted certificate (the Hub's own one), so fetch it
+  // in the page and save it from memory - the same way the Java launcher is saved.
+  const saveBlob = (blob, name) => { const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name;
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000); };
+  const kd = $("#kvmdiag"); if (kd) kd.onclick = async e => { e.preventDefault();
+    try { const r = await fetch(`/api/servers/${id}/kvm-diagnostics.zip`);
+      if (!r.ok) throw new Error("HTTP " + r.status + " " + (await r.text()).slice(0, 200));
+      saveBlob(await r.blob(), `console-diagnostics-${(s.name || "idrac").replace(/[^A-Za-z0-9_-]+/g, "-")}.zip`);
+      toast("Diagnostics saved - attach the zip in the chat"); }
+    catch (er) { toast("Download failed: " + er.message + " - use 'Copy diagnostics as text' instead", 1); } };
   const h5 = $("#h5"); if (h5) h5.onclick = () => window.open(`/kvm/${id}/launch`, `kvm${id}`, "width=1280,height=900");
   $("#java").onclick = async () => {
     const m = $("#javamsg"); if (m) m.innerHTML = `<p class="muted">Getting the launcher from the iDRAC…</p>`;
