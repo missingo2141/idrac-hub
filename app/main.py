@@ -41,9 +41,23 @@ async def lifespan(app):
 app = FastAPI(title="iDRAC Hub", lifespan=lifespan)
 
 
+REQUESTS = __import__("collections").deque(maxlen=400)   # every request the hub served, for diagnostics
+_QUIET = ("/static/", "/novnc/", "/api/dashboard", "/api/version", "/api/auth/state")
+
+
 @app.middleware("http")
 async def no_stale_files(request: Request, call_next):
-    resp = await call_next(request)
+    t0 = time.time()
+    try:
+        resp = await call_next(request)
+    except Exception as e:
+        REQUESTS.append(f"{time.strftime('%H:%M:%S')} {request.method} {kvmproxy.redact(str(request.url.path))} -> EXCEPTION {e!r}")
+        raise
+    p = request.url.path
+    if not p.startswith(_QUIET):
+        q = kvmproxy.redact(request.url.query)[:160]
+        REQUESTS.append(f"{time.strftime('%H:%M:%S')} {request.method} {p}{'?' + q if q else ''} -> {resp.status_code} "
+                        f"{int((time.time() - t0) * 1000)}ms from {request.client.host if request.client else '?'}")
     # Browsers must re-check the UI files every time (cheap: they get 304 Not Modified when unchanged)
     if request.url.path.startswith(("/static/", "/novnc/")) or request.url.path in ("/",) \
             or request.url.path.startswith("/console/"):
@@ -1094,6 +1108,14 @@ def _hub_addr(request):
     return host, port
 
 
+@app.post("/api/servers/{sid}/kvm-event", dependencies=[Depends(require_auth)])
+async def kvm_event(sid: int, request: Request):
+    d = await request.json()
+    kvmproxy.log(sid, f"console tab: {str(d.get('msg', ''))[:300]}")
+    kvmproxy.save(sid)
+    return {"ok": True}
+
+
 @app.get("/api/servers/{sid}/kvm-log", dependencies=[Depends(require_auth)])
 def kvm_log(sid: int):
     return {"lines": list(kvmproxy.trace.get(sid, []))}
@@ -1153,7 +1175,20 @@ def _diag_extra(sid, row):
     return {"server": {"name": row["name"], "port": row["port"]}, "model": d.get("model"), "idrac_fw": d.get("idrac_fw"),
             "idrac_model": d.get("idrac_model"), "inventory_system": (inventory.cached(sid) or {}).get("system", {}),
             "hub_version": updates.current(), "license": (inventory.cached(sid) or {}).get("license"),
-            "hub": net.hub_info()}
+            "hub": net.hub_info(), "hub_requests": list(REQUESTS)[-250:], "hub_log_tail": _hub_log_tail()}
+
+
+def _hub_log_tail(n=300):
+    p = os.environ.get("IDRAC_HUB_LOG")
+    if not p or not os.path.exists(p):
+        return []
+    try:
+        with open(p, "rb") as f:
+            f.seek(max(0, os.path.getsize(p) - 200_000))
+            lines = f.read().decode("utf-8", "replace").splitlines()[-n:]
+        return [kvmproxy.redact(l) for l in lines]
+    except Exception as e:
+        return [f"couldn't read hub log: {e}"]
 
 
 @app.get("/api/servers/{sid}/kvm-diagnostics.txt", dependencies=[Depends(require_auth)])
@@ -1165,12 +1200,7 @@ def kvm_diagnostics_text(sid: int):
 @app.get("/api/servers/{sid}/kvm-diagnostics.zip", dependencies=[Depends(require_auth)])
 def kvm_diagnostics(sid: int):
     row = get_row(sid)
-    st = poller.status.get(sid) or {}
-    d = st.get("data") or {}
-    inv = (inventory.cached(sid) or {}).get("system", {})
-    extra = {"server": {"name": row["name"], "port": row["port"]}, "model": d.get("model"), "idrac_fw": d.get("idrac_fw"),
-             "idrac_model": d.get("idrac_model"), "inventory_system": inv, "hub": net.hub_info(),
-             "hub_version": updates.current(), "license": (inventory.cached(sid) or {}).get("license")}
+    extra = _diag_extra(sid, row)
     data = kvmproxy.bundle(sid, extra)
     fname = re.sub(r"[^A-Za-z0-9_-]+", "-", row["name"]).strip("-") or "idrac"
     return Response(data, media_type="application/zip",

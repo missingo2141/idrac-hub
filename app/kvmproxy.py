@@ -203,7 +203,8 @@ async def start(sid, row, creds, hub_host, hub_port):
         except Exception:
             _locale_cache[sid] = {}
     capture[sid] = {"files": [], "frames": [], "browser": [], "started": time.time()}
-    trace[sid] = deque(maxlen=300)
+    old = list(trace.get(sid, []))[-20:]       # keep what led up to this launch (clicks, launch request)
+    trace[sid] = deque(old + ["---- new console session ----"], maxlen=300)
     log(sid, f"console start: aimSession=<redacted> vmPriv={vm} locale={len(_locale_cache.get(sid) or {})} strings (aim={'set' if aim else 'empty'})")
     title = f"{row['name']}, User: {user}"
     q = (f"ipAddr={quote(hub_host)}&kvmPort={hub_port}&vmPriv={vm}&title={quote(title)}&lang=en"
@@ -265,6 +266,8 @@ def bundle(sid, extra):
         lines = list(trace.get(sid, []))
         z.writestr("trace.txt", "\n".join(lines) if lines else
                    "NO CONSOLE ATTEMPT RECORDED for this server yet. Open the remote console first, wait ~20 s, then download again.")
+        z.writestr("hub_requests.txt", "\n".join(extra.pop("hub_requests", []) or ["(none)"]))
+        z.writestr("hub_log_tail.txt", "\n".join(extra.pop("hub_log_tail", []) or ["(no log file)"]))
         z.writestr("browser.json", json.dumps(cap["browser"], indent=1))
         z.writestr("kvm_frames.json", json.dumps(cap["frames"], indent=1))
         z.writestr("info.json", json.dumps(extra, indent=1, default=str))
@@ -288,9 +291,12 @@ def bundle(sid, extra):
 def summary_text(sid, extra):
     """Plain-text version of the diagnostics (no viewer files) to copy & paste."""
     cap = _cap(sid)
-    if not trace.get(sid):
-        return "NO CONSOLE ATTEMPT RECORDED for this server yet. Open the remote console first, wait ~20 s, then copy again."
+    reqs = extra.pop("hub_requests", [])
+    extra.pop("hub_log_tail", None)
     out = ["== iDRAC Hub console diagnostics ==", json.dumps(extra, default=str)[:1500], "", "== hub trace =="]
+    if not trace.get(sid):
+        out.append("NO CONSOLE ATTEMPT RECORDED for this server")
+    out += ["", "== requests the hub received (newest last) =="] + reqs[-80:]
     out += list(trace.get(sid, []))[-120:]
     out += ["", "== browser (Dell viewer) =="]
     out += [f"{time.strftime('%H:%M:%S', time.localtime((e.get('t') or 0) / 1000))} {e.get('type')}: {e.get('msg', '')[:600]}"

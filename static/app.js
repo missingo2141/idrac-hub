@@ -396,7 +396,16 @@ function tabConsole(T, id, s, st, x) {
       saveBlob(await r.blob(), `console-diagnostics-${(s.name || "idrac").replace(/[^A-Za-z0-9_-]+/g, "-")}.zip`);
       toast("Diagnostics saved - attach the zip in the chat"); }
     catch (er) { toast("Download failed: " + er.message + " - use 'Copy diagnostics as text' instead", 1); } };
-  const h5 = $("#h5"); if (h5) h5.onclick = () => window.open(`/kvm/${id}/launch`, `kvm${id}`, "width=1280,height=900");
+  const h5 = $("#h5"); if (h5) h5.onclick = () => {
+    const w = window.open(`/kvm/${id}/launch`, `kvm${id}`, "width=1280,height=900");
+    const note = (m) => fetch(`/api/servers/${id}/kvm-event`, {method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({msg: m})}).catch(() => {});
+    if (!w) { note("Open remote console clicked - the browser BLOCKED the popup window");
+      alert("Your browser blocked the console window. Allow pop-ups for this site (icon at the right of the address bar), then click again."); return; }
+    note(`Open remote console clicked - popup opened (${navigator.userAgent})`);
+    setTimeout(() => { try { note(`popup after 8s: ${w.closed ? "CLOSED" : w.location.href.replace(/(ST\d|TokenKey|aimSession)=[^&]*/g, "$1=…")} title="${w.closed ? "" : w.document.title}"`); }
+      catch (e) { note("popup after 8s: can't read it (" + e.message + ")"); } }, 8000);
+  };
   $("#java").onclick = async () => {
     const m = $("#javamsg"); if (m) m.innerHTML = `<p class="muted">Getting the launcher from the iDRAC…</p>`;
     const r = await fetch(`/api/servers/${id}/console.jnlp`);
