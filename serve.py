@@ -116,7 +116,9 @@ def main():
         f = open(a.log, "a", buffering=1, encoding="utf-8")
         sys.stdout = sys.stderr = f
     import time
+    import logging
     import uvicorn
+    logging.getLogger("paramiko").setLevel(logging.CRITICAL)   # old iDRACs' SSH quirks are handled; don't spam the log
     stop_other_hubs()
     os.environ["IDRAC_HUB_STARTED"] = str(time.time())
     host = os.environ.get("HOST", "0.0.0.0")

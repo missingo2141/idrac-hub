@@ -262,7 +262,8 @@ async function renderServer(id, tab) {
   const mine = gen;
   let d; try { d = await api("GET", `/api/servers/${id}`); } catch (e) { app.innerHTML = esc(e.message); return; }
   if (mine !== gen) return;
-  const s = d.server, st = d.status || {}, x = st.data || {};
+  const s = d.server, st = d.status || {}, x = Object.assign({}, st.data || {});
+  if (!x.idrac_fw && d.idrac_fw) x.idrac_fw = d.idrac_fw;   // live status not in yet (Hub just restarted)
   app.innerHTML = `
     <div class="row"><a href="#/">← Dashboard</a></div>
     <div class="row" style="margin-top:10px"><span class="dot ${x.power_state === "On" ? "on" : ""}"></span>
@@ -369,11 +370,12 @@ function tabConsole(T, id, s, st, x) {
       <div id="javamsg"></div>` : `
       <p>Opens the iDRAC's own HTML5 console in a new tab, logged in automatically.</p>
       <div class="row"><button class="primary" id="kvm" style="font-size:16px;padding:10px 18px">Open iDRAC console ↗</button></div>`}
-      <h3>${legacy ? "Fallback: " : ""}console via the iDRAC's VNC server</h3>
-      <p class="muted" style="font-size:13px">Runs in this browser with no Java, via the iDRAC's VNC server. ${legacy ? "On iDRAC7/8 an active VNC session locks out the iDRAC's own Virtual Console - turn VNC off when you're done." : ""}</p>
-      <div class="row"><button id="open">Open in the Hub</button><button id="repair" title="Resets the iDRAC's VNC settings and password">Repair</button>
+      ${legacy ? `<details style="margin-top:14px"><summary><b>Fallback: VNC console</b> <span class="muted">(only if the button above doesn't work)</span></summary>` : `<h3>Console via the iDRAC's VNC server</h3>`}
+      <p class="muted" style="font-size:13px">Runs in this browser with no Java, via the iDRAC's VNC server. ${legacy ? "<b>Not the same as Dell's console above.</b> On iDRAC7/8 an active VNC session locks out Dell's own console - turn VNC off when you're done." : ""}</p>
+      <div class="row"><button id="open">${legacy ? "Open VNC fallback" : "Open in the Hub"}</button><button id="repair" title="Resets the iDRAC's VNC settings and password">Repair</button>
         <button id="vncoff" title="Turns the iDRAC's VNC server off, freeing its Virtual Console">Turn VNC off</button>
         <button id="ccheck" title="Tests every step the console and preview need">Check console</button></div>
+      ${legacy ? "</details>" : ""}
       <div id="licinfo" class="muted" style="margin-top:10px;font-size:13px"></div><div id="ccreport"></div>
       <h3>Other ways in</h3>
       <div class="row">${legacy ? `<button id="kvm">iDRAC console page ↗</button>` : `<button id="java">Java console (.jnlp)</button>`}<a href="https://${esc(s.host)}${s.port !== 443 ? ":" + s.port : ""}/" target="_blank" rel="noopener"><button>iDRAC web UI ↗</button></a></div>

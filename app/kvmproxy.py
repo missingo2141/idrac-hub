@@ -294,10 +294,8 @@ def summary_text(sid, extra):
     reqs = extra.pop("hub_requests", [])
     extra.pop("hub_log_tail", None)
     out = ["== iDRAC Hub console diagnostics ==", json.dumps(extra, default=str)[:1500], "", "== hub trace =="]
-    if not trace.get(sid):
-        out.append("NO CONSOLE ATTEMPT RECORDED for this server")
+    out += list(trace.get(sid, []))[-120:] or ["NO CONSOLE ATTEMPT RECORDED for this server"]
     out += ["", "== requests the hub received (newest last) =="] + reqs[-80:]
-    out += list(trace.get(sid, []))[-120:]
     out += ["", "== browser (Dell viewer) =="]
     out += [f"{time.strftime('%H:%M:%S', time.localtime((e.get('t') or 0) / 1000))} {e.get('type')}: {e.get('msg', '')[:600]}"
             for e in cap["browser"][-150:]]

@@ -27,6 +27,13 @@ SESSION_TTL = 7 * 24 * 3600
 
 @asynccontextmanager
 async def lifespan(app):
+    loop = asyncio.get_running_loop()
+
+    def _quiet(lp, ctx):   # Windows logs a traceback every time a browser drops a connection - harmless
+        if isinstance(ctx.get("exception"), (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+            return
+        lp.default_exception_handler(ctx)
+    loop.set_exception_handler(_quiet)
     task = asyncio.create_task(poller.loop())
     yield
     task.cancel()
@@ -54,10 +61,12 @@ async def no_stale_files(request: Request, call_next):
         REQUESTS.append(f"{time.strftime('%H:%M:%S')} {request.method} {kvmproxy.redact(str(request.url.path))} -> EXCEPTION {e!r}")
         raise
     p = request.url.path
-    if not p.startswith(_QUIET):
+    if not p.startswith(_QUIET) or resp.status_code >= 400:
         q = kvmproxy.redact(request.url.query)[:160]
+        why = getattr(request.state, "err", None)
         REQUESTS.append(f"{time.strftime('%H:%M:%S')} {request.method} {p}{'?' + q if q else ''} -> {resp.status_code} "
-                        f"{int((time.time() - t0) * 1000)}ms from {request.client.host if request.client else '?'}")
+                        f"{int((time.time() - t0) * 1000)}ms from {request.client.host if request.client else '?'}"
+                        + (f"  [{kvmproxy.redact(str(why))[:300]}]" if why else ""))
     # Browsers must re-check the UI files every time (cheap: they get 304 Not Modified when unchanged)
     if request.url.path.startswith(("/static/", "/novnc/")) or request.url.path in ("/",) \
             or request.url.path.startswith("/console/"):
@@ -300,7 +309,13 @@ def dashboard():
 @app.get("/api/servers/{sid}", dependencies=[Depends(require_auth)])
 def server_detail(sid: int):
     row = get_row(sid)
-    return {"server": public(row), "status": poller.status.get(sid),
+    st = poller.status.get(sid) or {}
+    sysinv = (inventory.cached(sid) or {}).get("system") or {}
+    # Right after a Hub restart the live status is still empty - fall back to the saved inventory
+    fw = (st.get("data") or {}).get("idrac_fw") or sysinv.get("idrac_fw") or db.get_setting(f"fwhint:{sid}")
+    if (st.get("data") or {}).get("idrac_fw"):
+        db.set_setting(f"fwhint:{sid}", st["data"]["idrac_fw"]) if db.get_setting(f"fwhint:{sid}") != st["data"]["idrac_fw"] else None
+    return {"server": public(row), "status": st or None, "idrac_fw": fw,
             "history": list(poller.history.get(sid, []))}
 
 
@@ -669,9 +684,16 @@ class PrepareIn(BaseModel):
 
 @app.post("/api/servers/{sid}/console/prepare", dependencies=[Depends(require_auth)])
 async def console_prepare(sid: int, body: PrepareIn):
+    t0 = time.time()
     try:
-        return await asyncio.wait_for(_console_prepare(sid, body), 150)
+        r = await asyncio.wait_for(_console_prepare(sid, body), 150)
+        kvmproxy.log(sid, f"VNC prepare: ok={r.get('ok')} reason={r.get('reason')} {int(time.time() - t0)}s "
+                          f"{str(r.get('message') or '')[:200]} steps={[ (x.get('step') or x.get('name'), x.get('ok')) for x in (r.get('steps') or []) if isinstance(x, dict)][:12]}")
+        kvmproxy.save(sid)
+        return r
     except asyncio.TimeoutError:
+        kvmproxy.log(sid, "VNC prepare: TIMED OUT after 150 s")
+        kvmproxy.save(sid)
         return {"ok": False, "reason": "timeout", "steps": [],
                 "message": "The iDRAC took too long to answer (over 2½ minutes). Older iDRACs can be very slow right "
                            "after a reset or while busy - wait a minute and try again, or use Check console."}
@@ -1056,6 +1078,7 @@ def index():
 
 @app.get("/console/{sid}")
 def console_page(sid: int):
+    kvmproxy.log(sid, "VNC fallback console window opened (not Dell's viewer)")
     return _page("console.html")
 
 
@@ -1095,7 +1118,14 @@ def update_auto(body: dict):
 
 @app.exception_handler(RedfishError)
 async def rf_err(request, exc):
+    request.state.err = str(exc)
     return JSONResponse({"detail": str(exc)}, status_code=400)
+
+
+@app.exception_handler(HTTPException)
+async def http_err(request, exc):
+    request.state.err = exc.detail
+    return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=getattr(exc, "headers", None))
 
 
 # ---------------------------------------------------------------- Dell HTML5 console (iDRAC7/8) through the Hub
