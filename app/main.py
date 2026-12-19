@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, discovery, firmware, inventory, ipmi, kvmproxy, legacyweb, net, poller, ssh, updates, vnccheck
+from . import consolecheck, db, discovery, firmware, inventory, ipmi, kvmproxy, legacyweb, net, poller, ssh, updates, vnccheck
 from .crypto import decrypt, encrypt, hash_password, verify_password
 from .redfish import RedfishClient, RedfishError
 
@@ -1136,6 +1136,25 @@ def _hub_addr(request):
     host = request.url.hostname or "localhost"
     port = request.url.port or (443 if request.url.scheme == "https" else 80)
     return host, port
+
+
+@app.get("/api/servers/{sid}/console/readiness", dependencies=[Depends(require_auth)])
+async def console_readiness(sid: int, force: bool = False):
+    """Can Dell's remote console work here (licence, KVM port)? Cached 10 min; force=1 re-checks."""
+    row = get_row(sid)
+    st = poller.status.get(sid) or {}
+    fw = ((st.get("data") or {}).get("idrac_fw") or ((inventory.cached(sid) or {}).get("system") or {}).get("idrac_fw")
+          or db.get_setting(f"fwhint:{sid}") or "")
+    legacy = bool(re.match(r"[12]\.", fw))
+    try:
+        r = await asyncio.wait_for(consolecheck.readiness(sid, row, poller.creds(row), legacy, force), 170)
+    except asyncio.TimeoutError:
+        return {"verdict": "unknown", "message": "The iDRAC took too long to answer the check.", "notes": []}
+    kvmproxy.log(sid, f"readiness: {r.get('verdict')} - {r.get('message')} | licence={r.get('licence')} "
+                      f"port={r.get('kvm_port')}:{r.get('port_state')} notes={r.get('notes')}"[:900])
+    if r.get("kvm_port"):
+        kvmproxy.kvm_port[sid] = r["kvm_port"]
+    return r
 
 
 @app.post("/api/servers/{sid}/kvm-event", dependencies=[Depends(require_auth)])

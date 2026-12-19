@@ -82,6 +82,8 @@ pre.out{background:#0b0d10;border:1px solid var(--line);border-radius:8px;paddin
 .progress i{display:block;height:100%;background:var(--accent);transition:width .3s}
 .center{min-height:80vh;display:flex;align-items:center;justify-content:center}
 .callout{border-left:3px solid var(--warn);background:#221d12;padding:8px 12px;border-radius:6px;font-size:13px;margin:10px 0}
+.callout.crit{border-color:var(--crit);background:#2a1515}
+.callout.ok{border-color:var(--ok);background:#12221b}
 .callout.info{border-color:var(--accent);background:#121b25}
 canvas.chart{width:100%;height:180px}
 .curve-row{display:grid;grid-template-columns:1fr 1fr auto;gap:6px;margin-bottom:6px}

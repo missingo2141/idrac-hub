@@ -355,6 +355,7 @@ function tabConsole(T, id, s, st, x) {
     <div class="panel"><h2>Remote control</h2>
       ${legacy ? `
       <p>Opens <b>Dell's own HTML5 console</b> for this ${gen} in a window, already logged in - nothing to install or download. It runs through the Hub, so it works wherever the Hub does.</p>
+      <div id="ready" class="callout info">Checking whether the remote console can work on this iDRAC (licence, console port)…</div>
       <div class="row"><button class="primary" id="h5" style="font-size:16px;padding:10px 18px">Open remote console</button></div>
       <p class="muted" style="font-size:12px">Needs iDRAC firmware 2.30 or newer (this one: ${esc(fw)}). Full keyboard, mouse, Ctrl+Alt+Del and virtual media from Dell's toolbar.
         Not working? Open the console once, wait ~20 s, then <a href="#" id="kvmdiag"><b>Download diagnostics</b></a> and send that zip - it has everything needed to fix it (passwords and tokens removed). Can't download? <a href="#" id="kvmlog">Copy diagnostics as text</a></p><pre class="out" id="kvmlogout" hidden></pre>
@@ -369,6 +370,7 @@ function tabConsole(T, id, s, st, x) {
         </ol></details>
       <div id="javamsg"></div>` : `
       <p>Opens the iDRAC's own HTML5 console in a new tab, logged in automatically.</p>
+      <div id="ready" class="callout info">Checking the iDRAC licence…</div>
       <div class="row"><button class="primary" id="kvm" style="font-size:16px;padding:10px 18px">Open iDRAC console ↗</button></div>`}
       ${legacy ? `<details style="margin-top:14px"><summary><b>Fallback: VNC console</b> <span class="muted">(only if the button above doesn't work)</span></summary>` : `<h3>Console via the iDRAC's VNC server</h3>`}
       <p class="muted" style="font-size:13px">Runs in this browser with no Java, via the iDRAC's VNC server. ${legacy ? "<b>Not the same as Dell's console above.</b> On iDRAC7/8 an active VNC session locks out Dell's own console - turn VNC off when you're done." : ""}</p>
@@ -437,12 +439,20 @@ function tabConsole(T, id, s, st, x) {
   load();
   $("#snap").onclick = load;
   $("#auto").onchange = e => { clearInterval(it); if (e.target.checked) { it = every(load, 8000); timer = it; } };
-  api("GET", `/api/servers/${id}/inventory`).then(r => {
-    const l = r.inventory?.license; const el = $("#licinfo"); if (!el || !l) return;
-    el.innerHTML = l.expired ? `<div class="callout">Licence: <b>${esc(l.name)}</b> - <b>expired ${esc((l.expiry || "").slice(0, 10))}</b>. If the console stays blank, an expired trial is a likely reason; Dell's remote console needs a valid Enterprise licence.</div>` :
-      l.level ? (l.console === false ? `<div class="callout">Licence: <b>${esc(l.name)}</b>. Remote console needs an iDRAC Enterprise or Datacenter licence.</div>` :
-      `Licence: <b>${esc(l.name)}</b> ✓`) : "";
-  }).catch(() => {});
+
+  const showReady = r => {
+    const el = $("#ready"); if (!el) return;
+    const bad = ["no_license", "port_closed"].includes(r.verdict), warn = ["unreachable", "unknown"].includes(r.verdict);
+    el.className = "callout " + (bad ? "crit" : warn ? "" : "ok");
+    el.innerHTML = `${bad ? "<b>Remote console not available.</b> " : r.verdict === "ok" ? "✓ " : ""}${esc(r.message || "")}
+      <span class="muted" style="font-size:12px"> · checked ${ago(r.checked)} · <a href="#" id="recheck">re-check</a></span>`;
+    const b = $("#h5") || $("#kvm");
+    if (b) { b.classList.toggle("primary", !bad); b.style.fontSize = bad ? "13px" : "16px";
+      b.textContent = bad ? "Try anyway" : (b.id === "h5" ? "Open remote console" : "Open iDRAC console ↗"); }
+    const rc = $("#recheck"); if (rc) rc.onclick = e => { e.preventDefault(); el.className = "callout info"; el.textContent = "Re-checking…";
+      api("GET", `/api/servers/${id}/console/readiness?force=1`).then(showReady).catch(x => { el.textContent = x.message; }); };
+  };
+  api("GET", `/api/servers/${id}/console/readiness`).then(showReady).catch(e => { const el = $("#ready"); if (el) { el.className = "callout"; el.textContent = "Couldn't check: " + e.message; } });
   const openConsole = repair => window.open(`/console/${id}${repair ? "?repair=1" : ""}`, `console${id}`, "width=1180,height=860");
   $("#open").onclick = () => openConsole(false);
   $("#repair").onclick = () => openConsole(true);
