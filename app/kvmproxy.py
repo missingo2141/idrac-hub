@@ -145,10 +145,26 @@ DIAG_JS = r"""<script>(function () {
   var realClose = window.close;
   window.close = function () {
     send("window-close", "the viewer tried to close this window\n" + (new Error().stack || "")); flush();
-    var d = document.createElement("div");
-    d.style.cssText = "position:fixed;top:40px;left:20px;right:20px;z-index:99999;background:#3a1d1d;color:#fff;padding:14px;font:14px sans-serif;border-radius:8px";
-    d.textContent = "Dell's viewer gave up and tried to close this window. The details were saved - use 'Download diagnostics' on the Hub's Console tab.";
+    if (window.__hubBanner) return;
+    var d = window.__hubBanner = document.createElement("div");
+    d.style.cssText = "position:fixed;top:40px;left:20px;right:20px;z-index:99999;background:#3a1d1d;color:#fff;padding:14px;font:14px sans-serif;border-radius:8px;white-space:pre-wrap";
+    d.textContent = "Dell's viewer couldn't connect. Working out why...";
     (document.body || document.documentElement).appendChild(d);
+    // show the Hub's own findings (port refused, diagnosis from the iDRAC's settings) right here
+    var m = /\/kvm\/(\d+)\//.exec(location.pathname), tries = 0;
+    function poll() {
+      if (!m) return;
+      realFetch.call(window, "/api/servers/" + m[1] + "/kvm-log").then(function (r) { return r.text(); }).then(function (t) {
+        var lines = JSON.parse(t).lines || [], pick = [], start = 0;
+        for (var k = 0; k < lines.length; k++) if (lines[k].indexOf("new console session") >= 0) start = k;
+        for (var i = start; i < lines.length; i++) if (/DIAGNOSIS|FAILED|unreachable/.test(lines[i])) pick.push(lines[i].replace(/^\S+ \[pid \d+\] /, ""));
+        var diag = null; for (var j = pick.length - 1; j >= 0; j--) if (/DIAGNOSIS/.test(pick[j])) { diag = pick[j]; break; }
+        d.textContent = "Dell's viewer couldn't connect.\n\n" + (diag || (pick.length ? pick[pick.length - 1] + "\n\nChecking the iDRAC's settings..." : "Checking the iDRAC's settings...")) +
+          "\n\nFull details: 'Download diagnostics' on the Hub's Console tab.";
+        if (!diag && ++tries < 15) setTimeout(poll, 5000);
+      }).catch(function () { if (++tries < 15) setTimeout(poll, 5000); });
+    }
+    setTimeout(poll, 1500);
   };
   var realOpen = window.open;
   window.__hubRealOpen = realOpen;
@@ -333,24 +349,75 @@ def summary_text(sid, extra):
 
 
 async def _explain_kvm_refused(sid, row, creds, port, err):
-    """The iDRAC's KVM port didn't answer - read its Virtual Console settings so the reason is in the log."""
-    from . import ssh
+    """The iDRAC's KVM port didn't answer - collect the iDRAC's own view (Redfish, web API, racadm) so the
+    reason is in the diagnostics, and only state a diagnosis the evidence supports."""
+    from . import poller, ssh
     host, user, pw = creds
+    found = {}
+
+    # 1. Redfish attributes (iDRAC7/8 2.40+)
+    try:
+        c = await poller.client_for(row)
+        attrs = await asyncio.wait_for(c.attributes(), 40)
+        keep = {k: v for k, v in attrs.items()
+                if k.split(".")[0] in ("VirtualConsole", "VNCServer", "Lockdown", "RFS", "VirtualMedia")
+                or "licen" in k.lower()}
+        found.update(keep)
+        log(sid, "Redfish attributes: " + (json.dumps(keep)[:1200] if keep else f"none of interest ({len(attrs)} attributes read)"))
+    except Exception as e:
+        log(sid, f"Redfish attributes not readable: {e!r}"[:300])
+
+    # 2. the web API the iDRAC's own pages use (unknown keys are simply left out of the reply)
+    try:
+        s = legacyweb.session(sid, host, row["port"], user, pw)
+        r = await s.request("GET", "/data?get=kvmEnabled,kvmPort,kvmMaxSessions,kvmActiveSessions,vncEnabled,"
+                                   "vncPort,vcPluginType,licenseType,license,racLicense")
+        log(sid, "iDRAC web data: " + redact(re.sub(r"\s+", " ", r.text))[:800])
+        for k, v in re.findall(r"<(\w+)>([^<]*)</\1>", r.text):
+            found.setdefault("web." + k, v)
+    except Exception as e:
+        log(sid, f"iDRAC web data not readable: {e!r}"[:300])
+
+    # 3. racadm over SSH
     try:
         out = await ssh.run(host, row.get("ssh_port") or 22, user, pw, "racadm get iDRAC.VirtualConsole", timeout=40)
-        log(sid, "iDRAC.VirtualConsole settings: " + " | ".join(l.strip() for l in out.splitlines() if "=" in l)[:900])
-        m = re.search(r"Enable=(\w+)", out)
-        pm = re.search(r"\bPort=(\d+)", out)
-        if m and m.group(1).lower() in ("disabled", "0"):
-            log(sid, "DIAGNOSIS: Virtual Console is DISABLED on this iDRAC (iDRAC Settings > Virtual Console > Enabled)")
-        elif pm and int(pm.group(1)) != port:
-            log(sid, f"DIAGNOSIS: the iDRAC's console port is {pm.group(1)}, not {port} - using that next time")
-            kvm_port[sid] = int(pm.group(1))
-        else:
-            log(sid, f"DIAGNOSIS: port {port} refused although Virtual Console looks enabled - a firewall/route between "
-                     f"the Hub and {host}, or the iDRAC's console service is stuck (reset the iDRAC)")
+        lines = [l.strip() for l in out.splitlines() if "=" in l]
+        log(sid, "racadm iDRAC.VirtualConsole: " + (" | ".join(lines)[:900] if lines else
+                 f"NO SETTINGS RETURNED - raw reply: {out.strip()[:300]!r}"))
+        for l in lines:
+            k, _, v = l.partition("=")
+            found.setdefault("VirtualConsole.1." + k.strip().lstrip("#").split(".")[-1], v.strip())
     except Exception as e:
-        log(sid, f"couldn't read the iDRAC's Virtual Console settings over SSH: {e!r}")
+        log(sid, f"racadm not readable over SSH: {e!r}"[:300])
+
+    def val(*keys):
+        for k in keys:
+            for fk, fv in found.items():
+                if fk.lower() == k.lower():
+                    return str(fv)
+        return None
+
+    enable = val("VirtualConsole.1.Enable", "web.kvmEnabled")
+    vport = val("VirtualConsole.1.Port", "web.kvmPort")
+    vnc = val("VNCServer.1.Enable", "web.vncEnabled")
+    active = val("VirtualConsole.1.ActiveSessions", "web.kvmActiveSessions")
+    if enable is not None and enable.lower() in ("disabled", "0", "false"):
+        log(sid, "DIAGNOSIS: Virtual Console is DISABLED on this iDRAC - enable it in the iDRAC web page "
+                 "(iDRAC Settings > Virtual Console > Enabled)")
+    elif vport and vport.isdigit() and int(vport) != port:
+        log(sid, f"DIAGNOSIS: the iDRAC's console port is {vport}, not {port} - the Hub will use that next time")
+        kvm_port[sid] = int(vport)
+    elif vnc and vnc.lower() in ("enabled", "1", "true"):
+        log(sid, "DIAGNOSIS: the iDRAC's VNC server is ON - on iDRAC7/8 it can lock out the Virtual Console. "
+                 "Turn VNC off (Console tab > Fallback > Turn VNC off) and try again")
+    elif enable is None:
+        log(sid, f"DIAGNOSIS UNKNOWN: this iDRAC wouldn't report its Virtual Console settings. Port {port} is closed on "
+                 f"{host}. Most likely: Virtual Console needs an iDRAC Enterprise licence (Express has none), or it's "
+                 f"disabled - check the iDRAC web page: Overview > Licenses, and iDRAC Settings > Virtual Console")
+    else:
+        log(sid, f"DIAGNOSIS: Virtual Console reports enabled (port {vport or port}, active sessions {active}) yet {host}:{port} "
+                 f"refuses connections - the console service on the iDRAC is stuck, or something between the Hub and "
+                 f"{host} blocks port {port}")
     save(sid)
 
 
