@@ -1186,6 +1186,7 @@ async def _kvm_http(sid, request: Request, path: str):
         status_code, headers, content = await kvmproxy.proxy_http(
             sid, row, poller.creds(row), "/" + path + (f"?{qs}" if qs else ""), request.method, body, dict(request.headers))
     except Exception as e:
+        kvmproxy.log(sid, kvmproxy.redact(f"FAILED {request.method} /{path[:120]}: {net.describe(e)}"))
         return Response(f"iDRAC unreachable: {net.describe(e)}", status_code=502)
     return Response(content, status_code=status_code, headers=headers)
 

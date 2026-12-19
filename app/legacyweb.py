@@ -64,8 +64,10 @@ class _Session:
         self.client = None
         self.st2 = None
         self.last = 0
+        self.on_retry = None   # callback for retry notes (console diagnostics)
         self.busy = 0          # open KVM consoles using this web session (don't log it out under them)
         self.lock = asyncio.Lock()
+        self.gate = asyncio.Semaphore(3)   # old iDRAC web servers stall when a browser fetches many files at once
 
     async def ensure(self):
         """Logged-in web session (re-login when old)."""
@@ -95,18 +97,37 @@ class _Session:
         """Like request(), but returns (status, headers, body) with the body decoded by us: iDRAC7/8 label
         compression inconsistently (gzip files sent as 'deflate', double labels...), which breaks httpx."""
         await self.ensure()
-        for attempt in range(2):
+        relogged, tries = False, 0
+        while True:
             h = dict(self._h())
             h.update(headers or {})
             req = self.client.build_request(method, self.base + path, content=content, headers=h)
-            r = await self.client.send(req, stream=True)
             try:
-                raw = b"".join([c async for c in r.aiter_raw()])
-            finally:
-                await r.aclose()
+                async with self.gate:
+                    r = await self.client.send(req, stream=True)
+                    try:
+                        raw = b"".join([c async for c in r.aiter_raw()])
+                    finally:
+                        await r.aclose()
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.RemoteProtocolError,
+                    httpx.ReadError, httpx.PoolTimeout) as e:
+                tries += 1
+                if tries >= 4:
+                    raise
+                if self.on_retry:
+                    self.on_retry(f"{method} {path[:80]}: {e.__class__.__name__} - retry {tries}/3")
+                await asyncio.sleep(1.5 * tries)
+                continue
+            if r.status_code == 503 and tries < 3:      # iDRAC busy
+                tries += 1
+                if self.on_retry:
+                    self.on_retry(f"{method} {path[:80]}: iDRAC busy (503) - retry {tries}/3")
+                await asyncio.sleep(1.5 * tries)
+                continue
             relogin = r.status_code in (401, 403) or (r.headers.get("content-type", "").startswith("text/xml")
                                                       and b"<authResult>" in _decode(raw, r.headers)[:400])
-            if relogin and attempt == 0:
+            if relogin and not relogged:
+                relogged = True
                 async with self.lock:
                     await self._login()
                 continue
@@ -119,7 +140,7 @@ class _Session:
             await self.close()
         # Behave like the browser the iDRAC web UI expects. iDRAC8 answers 404 to requests without
         # browser-style Accept / Accept-Encoding headers (the same quirk Spotify's 'moob' tool works around).
-        self.client = httpx.AsyncClient(verify=SSL_CTX, trust_env=False, timeout=httpx.Timeout(25, connect=8),
+        self.client = httpx.AsyncClient(verify=SSL_CTX, trust_env=False, timeout=httpx.Timeout(30, connect=15),
                                         limits=httpx.Limits(max_keepalive_connections=0),
                                         headers={"Connection": "close", "User-Agent": BROWSER_UA,
                                                  "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",

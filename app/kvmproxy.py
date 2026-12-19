@@ -95,6 +95,7 @@ def log(sid, msg):
     trace.setdefault(sid, deque(maxlen=300)).append(f"{time.strftime('%H:%M:%S')} [pid {_os.getpid()}] {msg}")
     print(f"[kvm {sid}] {msg}", flush=True)
 active: dict = {}      # sid -> number of open KVM sockets
+kvm_port: dict = {}    # sid -> the iDRAC's virtual console port (read at launch)
 
 
 DIAG_JS = r"""<script>(function () {
@@ -214,6 +215,14 @@ async def start(sid, row, creds, hub_host, hub_port):
     if aim is None:
         raise legacyweb.LegacyError("the iDRAC didn't give a console session id (aimSession)")
     vm = "true" if str(vars_.get("accessVirtualMedia")) == "1" else "false"
+    kvm_port[sid] = 5900
+    try:   # the iDRAC's virtual console port can be changed from Dell's default 5900
+        pr = await s.request("GET", "/data?get=kvmPort")
+        m = re.search(r"<kvmPort>\s*(\d+)\s*</kvmPort>", pr.text)
+        if m:
+            kvm_port[sid] = int(m.group(1))
+    except Exception as e:
+        log(sid, f"couldn't read the KVM port ({e.__class__.__name__}) - assuming 5900")
     if sid not in _locale_cache:
         try:
             lr = await s.request("GET", "/locale/locale_en.json")
@@ -223,7 +232,7 @@ async def start(sid, row, creds, hub_host, hub_port):
     capture[sid] = {"files": [], "frames": [], "browser": [], "started": time.time()}
     old = list(trace.get(sid, []))[-20:]       # keep what led up to this launch (clicks, launch request)
     trace[sid] = deque(old + ["---- new console session ----"], maxlen=300)
-    log(sid, f"console start: aimSession=<redacted> vmPriv={vm} locale={len(_locale_cache.get(sid) or {})} strings (aim={'set' if aim else 'empty'})")
+    log(sid, f"console start: KVM port {kvm_port[sid]}, aimSession=<redacted> vmPriv={vm} locale={len(_locale_cache.get(sid) or {})} strings (aim={'set' if aim else 'empty'})")
     title = f"{row['name']}, User: {user}"
     q = (f"ipAddr={quote(hub_host)}&kvmPort={hub_port}&vmPriv={vm}&title={quote(title)}&lang=en"
          f"&aimSession={quote(str(aim))}&ST2={s.st2}&TokenName=ST1&TokenKey={s.st1}")
@@ -234,6 +243,7 @@ async def proxy_http(sid, row, creds, path_qs, method, body, req_headers):
     """Relay one browser request for the viewer's files/data to the iDRAC."""
     host, user, pw = creds
     s = legacyweb.session(sid, host, row["port"], user, pw)
+    s.on_retry = lambda m: log(sid, redact("slow iDRAC: " + m))
     fwd = {k: v for k, v in req_headers.items() if k.lower() in ("accept", "content-type", "x-requested-with")}
     fwd["Accept-Encoding"] = "gzip, deflate"   # iDRAC 8 only serves gzip-compressed static files
     status, rh, content = await s.request_raw(method, path_qs, content=body or None, headers=fwd)
@@ -322,6 +332,28 @@ def summary_text(sid, extra):
     return "\n".join(out)
 
 
+async def _explain_kvm_refused(sid, row, creds, port, err):
+    """The iDRAC's KVM port didn't answer - read its Virtual Console settings so the reason is in the log."""
+    from . import ssh
+    host, user, pw = creds
+    try:
+        out = await ssh.run(host, row.get("ssh_port") or 22, user, pw, "racadm get iDRAC.VirtualConsole", timeout=40)
+        log(sid, "iDRAC.VirtualConsole settings: " + " | ".join(l.strip() for l in out.splitlines() if "=" in l)[:900])
+        m = re.search(r"Enable=(\w+)", out)
+        pm = re.search(r"\bPort=(\d+)", out)
+        if m and m.group(1).lower() in ("disabled", "0"):
+            log(sid, "DIAGNOSIS: Virtual Console is DISABLED on this iDRAC (iDRAC Settings > Virtual Console > Enabled)")
+        elif pm and int(pm.group(1)) != port:
+            log(sid, f"DIAGNOSIS: the iDRAC's console port is {pm.group(1)}, not {port} - using that next time")
+            kvm_port[sid] = int(pm.group(1))
+        else:
+            log(sid, f"DIAGNOSIS: port {port} refused although Virtual Console looks enabled - a firewall/route between "
+                     f"the Hub and {host}, or the iDRAC's console service is stuck (reset the iDRAC)")
+    except Exception as e:
+        log(sid, f"couldn't read the iDRAC's Virtual Console settings over SSH: {e!r}")
+    save(sid)
+
+
 async def relay_ws(ws, sid, row, creds, path_qs):
     """Browser WebSocket <-> wss://<idrac>:5900 (the iDRAC 7/8 KVM)."""
     try:
@@ -333,7 +365,8 @@ async def relay_ws(ws, sid, row, creds, path_qs):
     host, user, pw = creds
     s = legacyweb.session(sid, host, row["port"], user, pw)
     sub = ws.scope.get("subprotocols") or []
-    url = f"wss://{host}:5900{path_qs or '/'}"
+    port = kvm_port.get(sid, 5900)
+    url = f"wss://{host}:{port}{path_qs or '/'}"
     kw = {hdr_kw: {"Origin": f"https://{host}", "Cookie": s.cookie()}}
     try:
         try:   # never go through a system proxy to reach the iDRAC (websockets >= 15 uses one by default)
@@ -346,7 +379,8 @@ async def relay_ws(ws, sid, row, creds, path_qs):
     except Exception as e:
         log(sid, f"KVM socket {url} subprotocols={sub} FAILED: {e!r}")
         await ws.accept(subprotocol=sub[0] if sub else None)
-        await ws.close(code=1011, reason=f"iDRAC KVM port 5900 unreachable: {e.__class__.__name__}"[:120])
+        await ws.close(code=1011, reason=f"iDRAC KVM port {port} unreachable: {e.__class__.__name__}"[:120])
+        asyncio.create_task(_explain_kvm_refused(sid, row, creds, port, e))
         return
     # Chrome refuses the socket unless the server echoes one of the subprotocols it asked for
     chosen = upstream.subprotocol or (sub[0] if sub else None)
