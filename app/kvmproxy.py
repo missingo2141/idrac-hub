@@ -32,10 +32,11 @@ trace: dict = {}       # sid -> recent requests/sockets, for "Console log"
 capture: dict = {}     # sid -> {"files": [...], "frames": [...], "browser": [...], "started": ts}
 TEXT_TYPES = ("html", "javascript", "json", "xml", "css", "text/plain", "ecmascript")
 _SECRET = re.compile(r"((?:ST1|ST2|TokenKey|aimSession|VCSID2?|passwd|password|user)=)[^&\s\"'<>]+", re.I)
+_TEMPCRED = re.compile(r'("(?:tempUser|tempPass)"\s*:\s*"|setRPCredential user:|pass(?:word)?:\s*)[^"\s]*', re.I)
 
 
 def redact(text):
-    return _SECRET.sub(r"\1<redacted>", text)
+    return _TEMPCRED.sub(r"\1<redacted>", _SECRET.sub(r"\1<redacted>", text))
 
 
 import base64 as _b64
@@ -100,8 +101,18 @@ DIAG_JS = r"""<script>(function () {
   // iDRAC Hub diagnostics: record what Dell's viewer does in the browser and send it to the Hub.
   var q = [], url = location.pathname.replace(/[^/]*$/, "__hublog");
   function send(type, msg) { try { q.push({ t: Date.now(), type: type, msg: String(msg).slice(0, 4000) }); } catch (e) {} }
-  function flush() { if (!q.length) return; var b = JSON.stringify(q.splice(0, q.length));
-    try { fetch(url, { method: "POST", body: b, keepalive: true, headers: { "Content-Type": "application/json" } }); } catch (e) {} }
+  // Dell's viewer loads prototype.js, which adds Array/String toJSON methods that break JSON.stringify -
+  // take them off just while we serialise.
+  var realStringify = JSON.stringify, realFetch = window.fetch;
+  function toJSON(v) {
+    var saved = [], protos = [Array.prototype, String.prototype, Object.prototype, Number.prototype, Boolean.prototype, Date.prototype];
+    protos.forEach(function (p) { if (Object.prototype.hasOwnProperty.call(p, "toJSON")) { saved.push([p, p.toJSON]); delete p.toJSON; } });
+    try { return realStringify(v); } finally { saved.forEach(function (x) { x[0].toJSON = x[1]; }); }
+  }
+  function flush() {
+    if (!q.length) return;
+    try { var b = toJSON(q.splice(0, q.length));
+      realFetch.call(window, url, { method: "POST", body: b, keepalive: true, headers: { "Content-Type": "application/json" } }); } catch (e) {} }
   setInterval(flush, 1000); window.addEventListener("pagehide", flush);
   window.__hubLog = send;
   send("page", location.pathname + " UA=" + navigator.userAgent);
@@ -111,7 +122,10 @@ DIAG_JS = r"""<script>(function () {
   }, true);
   window.addEventListener("unhandledrejection", function (e) { send("promise-rejected", e.reason && (e.reason.stack || e.reason)); });
   ["log", "info", "warn", "error", "debug"].forEach(function (k) { var o = console[k]; console[k] = function () {
-    try { send("console." + k, Array.prototype.map.call(arguments, function (a) { try { return typeof a === "object" ? JSON.stringify(a) : String(a); } catch (e) { return String(a); } }).join(" ")); } catch (e) {}
+    try { var parts = [];   // plain loop: prototype.js replaces Array.prototype.map with one that breaks on 'arguments'
+      for (var i = 0; i < arguments.length; i++) { var a = arguments[i];
+        try { parts.push(typeof a === "object" ? toJSON(a) : String(a)); } catch (e) { parts.push(String(a)); } }
+      send("console." + k, parts.join(" ")); } catch (e) {}
     return o.apply(console, arguments); }; });
   var RealWS = window.WebSocket;
   function HubWS(u, p) {
@@ -143,7 +157,7 @@ DIAG_JS = r"""<script>(function () {
   XMLHttpRequest.prototype.send = function () { var x = this; x.addEventListener("loadend", function () {
     if (x.status >= 400 || x.status === 0) send("xhr-failed", x.__hub + " -> " + x.status); }); return XS.apply(this, arguments); };
   setTimeout(function () { send("snapshot-5s", "title=" + document.title + " text=" + (document.body ? document.body.innerText.slice(0, 500) : "")); }, 5000);
-  setTimeout(function () { var c = document.querySelectorAll("canvas"); send("snapshot-15s", "canvases=" + Array.prototype.map.call(c, function (x) { return x.width + "x" + x.height; }).join(",") + " text=" + (document.body ? document.body.innerText.slice(0, 500) : "")); }, 15000);
+  setTimeout(function () { var c = document.querySelectorAll("canvas"); var dims = []; for (var i = 0; i < c.length; i++) dims.push(c[i].width + "x" + c[i].height); send("snapshot-15s", "canvases=" + dims.join(",") + " text=" + (document.body ? document.body.innerText.slice(0, 500) : "")); }, 15000);
 })();</script>"""
 
 
@@ -151,7 +165,7 @@ def _shim(locale):
     """Stand-ins for the iDRAC web UI that normally opens the viewer (adapted from Rust Drac)."""
     return DIAG_JS + """<script>(function () {
   if (window.opener && window.opener.top && window.opener.top.localeObj) return;
-  var main = { localeObj: %s, htmlViewerWindow: null, activeXWindow: null };
+  var main = { localeObj: %s, lang: "en", htmlViewerWindow: null, activeXWindow: null };
   main.top = main;
   try { Object.defineProperty(window, "opener", { value: main, configurable: true }); } catch (e) { window.opener = main; }
   // The viewer first opens https://<kvm host>:<kvm port>/ in a popup so the user can accept that port's
@@ -161,17 +175,21 @@ def _shim(locale):
   window.open = function (url) {
     log("window-open", url);
     var t; try { t = new URL(url, location.href); } catch (e) { return realOpen.apply(window, arguments); }
-    var isCertCheck = (t.pathname === "/" || t.pathname === "") && !/\\.html?$/i.test(t.pathname);
-    if (/\\/(index|login|start|default)\\.html?$/i.test(t.pathname)) {   // the iDRAC main UI: not here
-      console.log("[iDRAC Hub] viewer asked to open " + t.pathname + " - ignored");
-      return { closed: false, focus: function () {}, close: function () {}, postMessage: function () {}, location: { href: url }, document: {} };
-    }
-    if (!isCertCheck) return realOpen.apply(window, arguments);
-    log("cert-check", "answered the viewer's certificate popup for " + t.origin);
-    var popup = { closed: false, location: { href: url }, focus: function () {}, close: function () { popup.closed = true; },
+    // Dell's viewer opens <kvm host:port>/ or /index.html and polls it with postMessage("Hello") until it gets a
+    // message back whose origin is exactly that host:port; only then does it open the KVM WebSocket.
+    // No real window is needed (the Hub's certificate is already accepted), so answer every popup the viewer opens.
+    var m = /^[a-z]+:\\/\\/[^\\/?#]+/i.exec(String(url));
+    var origin = m ? m[0] : t.origin;
+    log("cert-check", "answered the viewer's popup " + t.pathname + " for " + origin);
+    console.log("[iDRAC Hub] answered the viewer's certificate check for " + origin);
+    var popup = { closed: false, location: { href: url }, document: {}, focus: function () {},
+      close: function () { popup.closed = true; },
       postMessage: function () {
         if (popup.answered) return; popup.answered = true;
-        setTimeout(function () { window.dispatchEvent(new MessageEvent("message", { data: "accepted", origin: t.origin })); }, 0);
+        setTimeout(function () {
+          window.dispatchEvent(new MessageEvent("message", { data: "accepted", origin: origin }));
+          if (origin !== t.origin) window.dispatchEvent(new MessageEvent("message", { data: "accepted", origin: t.origin }));
+        }, 0);
       } };
     setTimeout(function () { try { popup.postMessage("x", "*"); } catch (e) {} }, 300);
     return popup;
@@ -330,8 +348,10 @@ async def relay_ws(ws, sid, row, creds, path_qs):
         await ws.accept(subprotocol=sub[0] if sub else None)
         await ws.close(code=1011, reason=f"iDRAC KVM port 5900 unreachable: {e.__class__.__name__}"[:120])
         return
-    await ws.accept(subprotocol=upstream.subprotocol)
-    log(sid, f"KVM socket {url} open (subprotocol {upstream.subprotocol})")
+    # Chrome refuses the socket unless the server echoes one of the subprotocols it asked for
+    chosen = upstream.subprotocol or (sub[0] if sub else None)
+    await ws.accept(subprotocol=chosen)
+    log(sid, f"KVM socket {url} open (browser asked {sub}, iDRAC chose {upstream.subprotocol}, sent {chosen})")
     counts = {"up": 0, "down": 0}
     s.busy += 1
     active[sid] = active.get(sid, 0) + 1

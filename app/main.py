@@ -1171,6 +1171,9 @@ async def kvm_launch(sid: int, request: Request):
     kvmproxy.log(sid, "launch OK - viewer page next")
     kvmproxy.save(sid)
     resp = RedirectResponse(url, status_code=302)
+    # Chrome may still hold viewer scripts from an earlier (broken) attempt and never ask the Hub for them -
+    # clear this site's HTTP cache so every launch loads Dell's files fresh through the Hub.
+    resp.headers["Clear-Site-Data"] = '"cache"'
     resp.set_cookie(KVM_COOKIE, str(sid), httponly=True, samesite="strict", secure=request.url.scheme == "https")
     return resp
 
