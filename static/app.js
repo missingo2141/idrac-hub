@@ -188,31 +188,37 @@ async function logout() { try { await api("POST", "/api/auth/logout"); } catch {
 
 // ------------------------------------------------------------------ add / edit server
 function serverForm(s = {}, prefill = {}) {
-  const v = {...{port: 443, username: "root", ssh_port: 22, vnc_port: 5901}, ...s, ...prefill};
+  const v = {...{port: 443, username: "", ssh_port: 22, vnc_port: 5901, protocol: "auto", ipmi_port: 623}, ...s, ...prefill};
   return `
     <label>Name</label><input id="f_name" value="${esc(v.name)}" placeholder="e.g. FX2 blade 1">
-    <div class="row"><div class="grow"><label>iDRAC IP / hostname</label><input id="f_host" value="${esc(v.host)}"></div>
+    <div class="row"><div class="grow"><label>BMC IP / hostname <span class="muted">(iDRAC, iLO, XCC, IPMI…)</span></label><input id="f_host" value="${esc(v.host)}"></div>
       <div style="width:90px"><label>HTTPS port</label><input id="f_port" type="number" value="${v.port}"></div></div>
     <div class="row"><div class="grow"><label>Username</label><input id="f_user" value="${esc(v.username)}" autocomplete="off"></div>
       <div class="grow"><label>Password ${s.id ? '<span class="muted">(blank = keep)</span>' : ""}</label><input id="f_pw" type="password" autocomplete="new-password"></div></div>
     <div class="row"><div class="grow"><label>Group</label><input id="f_group" value="${esc(v.group_name)}" placeholder="e.g. FX2s chassis"></div>
       <div style="width:90px"><label>SSH port</label><input id="f_ssh" type="number" value="${v.ssh_port}"></div>
       <div style="width:90px"><label>VNC port</label><input id="f_vnc" type="number" value="${v.vnc_port}"></div></div>
-    <label>Notes</label><input id="f_notes" value="${esc(v.notes)}">`;
+    <label>Notes</label><input id="f_notes" value="${esc(v.notes)}">
+    <details style="margin-top:8px"><summary class="muted">Advanced</summary>
+      <div class="row"><div class="grow"><label>Talk to it with</label><select id="f_proto">
+        ${[["auto", "Automatic (Redfish, else IPMI)"], ["redfish", "Redfish only"], ["ipmi", "IPMI only (older BMCs)"]].map(([k, l]) => `<option value="${k}" ${v.protocol === k ? "selected" : ""}>${l}</option>`).join("")}</select></div>
+      <div style="width:100px"><label>IPMI port</label><input id="f_ipmi" type="number" value="${v.ipmi_port || 623}"></div></div>
+      <p class="muted" style="font-size:12px">Default logins: Dell root/calvin · HPE Administrator/(tag on server) · Lenovo USERID/PASSW0RD · Supermicro ADMIN/(label on board).</p></details>`;
 }
 const readForm = m => ({name: $("#f_name", m).value.trim(), host: $("#f_host", m).value.trim(), port: +$("#f_port", m).value,
   username: $("#f_user", m).value.trim(), password: $("#f_pw", m).value || null, group_name: $("#f_group", m).value.trim(),
-  notes: $("#f_notes", m).value, ssh_port: +$("#f_ssh", m).value, vnc_port: +$("#f_vnc", m).value});
+  notes: $("#f_notes", m).value, ssh_port: +$("#f_ssh", m).value, vnc_port: +$("#f_vnc", m).value,
+  protocol: $("#f_proto", m).value, ipmi_port: +$("#f_ipmi", m).value});
 
 function openAddServer(prefill = {}) {
-  const m = modal(`<h2>Add iDRAC</h2>${serverForm({}, prefill)}
+  const m = modal(`<h2>Add server</h2>${serverForm({}, prefill)}
     <div id="testres" class="muted" style="margin-top:10px"></div>
     <div class="row" style="justify-content:flex-end;margin-top:14px"><button data-x>Cancel</button><button data-test>Test login</button><button class="primary" data-save>Save</button></div>`);
   $("[data-x]", m).onclick = () => m.remove();
   $("[data-test]", m).onclick = async () => {
     $("#testres", m).textContent = "Testing… (runs full diagnostics if it fails, up to ~30 s)";
     try { const r = await api("POST", "/api/servers/test", readForm(m));
-      $("#testres", m).innerHTML = r.ok ? `<span style="color:var(--ok)">✓ ${esc(r.model)} · ${esc(r.service_tag)} · ${esc(r.power)}</span>` :
+      $("#testres", m).innerHTML = r.ok ? `<span style="color:var(--ok)">✓ ${esc(r.vendor_name)} ${esc(r.bmc)} ${esc(r.bmc_fw || "")} · ${esc(r.model || "")} · ${esc(r.service_tag || "")} · power ${esc(r.power || "?")} · via ${esc(r.protocol)}</span>${r.note ? `<div class="muted">${esc(r.note)}</div>` : ""}` :
         `<span style="color:var(--crit)">✗ ${esc(r.error)}</span>${r.steps ? diagHtml(r.steps) : ""}`;
     } catch (e) { $("#testres", m).textContent = e.message; }
   };
@@ -231,7 +237,7 @@ async function renderDash() {
     dashCache = d;
     const S = d.servers;
     if (!S.length) {
-      app.innerHTML = `<div class="center"><div class="panel" style="max-width:460px;text-align:center"><h1>No iDRACs yet</h1>
+      app.innerHTML = `<div class="center"><div class="panel" style="max-width:460px;text-align:center"><h1>No servers yet</h1>
         <p class="muted">Add one by IP, or scan your network to find them.</p>
         <div class="row" style="justify-content:center"><button class="primary" id="addfirst" ${can("admin") ? "" : "hidden"}>+ Add server</button><a href="#/discover"><button>Scan network</button></a></div></div></div>`;
       const af = $("#addfirst"); if (af) af.onclick = () => openAddServer();
@@ -247,14 +253,14 @@ async function renderDash() {
     S.forEach(s => (groups[s.server.group_name || ""] ||= []).push(s));
     app.innerHTML = `
       <div class="tiles">
-        <div class="tile"><div class="v">${online}/${S.length}</div><div class="k">iDRACs reachable</div></div>
+        <div class="tile"><div class="v">${online}/${S.length}</div><div class="k">servers reachable</div></div>
         <div class="tile"><div class="v">${on}</div><div class="k">Hosts powered on</div></div>
         <div class="tile"><div class="v" style="color:${crit ? "var(--crit)" : "inherit"}">${crit}</div><div class="k">Critical issues</div></div>
         <div class="tile"><div class="v" style="color:${warn ? "var(--warn)" : "inherit"}">${warn}</div><div class="k">Warnings</div></div>
         <div class="tile"><div class="v" style="color:${tempColor(hottest)}">${hottest >= 0 ? hottest + "°C" : "—"}</div><div class="k">Hottest CPU</div></div>
         <div class="tile"><div class="v">${watts ? watts.toLocaleString() + " W" : "—"}</div><div class="k">Total power draw</div></div>
       </div>
-      ${allIssues.length ? `<div class="panel" style="margin-bottom:16px"><h2>Issues across all iDRACs</h2>
+      ${allIssues.length ? `<div class="panel" style="margin-bottom:16px"><h2>Issues across all servers</h2>
         ${allIssues.slice(0, 12).map(i => `<div class="issue ${sevClass(i.severity)}"><span class="i">${sevClass(i.severity) === "crit" ? "✖" : "▲"}</span>
           <a href="#/server/${i.id}">${esc(i.name)}</a><span>— ${esc(i.text)}</span></div>`).join("")}
         ${allIssues.length > 12 ? `<div class="muted">+${allIssues.length - 12} more</div>` : ""}</div>` : ""}
@@ -285,7 +291,8 @@ function card(s) {
     <input type="checkbox" class="sel" data-id="${s.server.id}" ${selected.has(s.server.id) ? "checked" : ""} title="Select for bulk actions">
     <div class="top"><span class="dot ${s.power_state === "On" ? "on" : ""}" title="Host power: ${esc(s.power_state || "?")}"></span>
       <span class="name">${esc(s.server.name)}</span></div>
-    <div class="sub">${esc(s.model || "")} ${s.service_tag ? "· " + esc(s.service_tag) : ""} · <span class="mono">${esc(s.server.host)}</span></div>
+    <div class="sub">${esc(s.model || "")} ${s.service_tag ? "· " + esc(s.service_tag) : ""} · <span class="mono">${esc(s.server.host)}</span>
+      ${s.bmc_name ? `<span class="muted"> · ${esc(s.bmc_name)}</span>` : ""}</div>
     ${s.ok === false ? `<span class="badge crit">Unreachable</span>` : s.ok == null ? `<span class="badge">Polling…</span>` :
       `<span class="badge ${sevClass(s.health)}">Health: ${esc(s.health || "?")}</span>`}
     ${s.raid && s.raid.health !== "OK" ? `<span class="badge ${s.raid.health === "Critical" ? "crit" : "warn"}">RAID ${esc(s.raid.health.toLowerCase())}</span>` : s.raid ? `<span class="badge ok">RAID OK</span>` : ""}
@@ -346,10 +353,12 @@ async function renderServer(id, tab) {
     <div class="row" style="margin-top:10px"><span class="dot ${x.power_state === "On" ? "on" : ""}"></span>
       <h1 style="margin:0">${esc(s.name)}</h1>
       ${st.ok === false ? `<span class="badge crit">Unreachable</span>` : `<span class="badge ${sevClass(x.health)}">Health: ${esc(x.health || "?")}</span>`}
-      <span class="muted">${esc(x.model || "")} · ${esc(x.service_tag || "")} · <span class="mono">${esc(s.host)}</span> · iDRAC ${esc(x.idrac_fw || "?")}</span>
+      <span class="muted">${esc(x.manufacturer && !/dell/i.test(x.manufacturer) ? x.manufacturer + " " : "")}${esc(x.model || "")} · ${esc(x.service_tag || "")} · <span class="mono">${esc(s.host)}</span> ·
+        ${esc(d.bmc_name || "BMC")} ${esc(x.bmc_fw || x.idrac_fw || "")}${d.protocol === "ipmi" ? ` <span class="badge">IPMI</span>` : ""}</span>
       <span class="grow"></span><span class="muted">updated ${ago(st.updated)}</span><button id="rf">Refresh</button>
-      <a href="https://${esc(s.host)}${s.port !== 443 ? ":" + s.port : ""}/" target="_blank" rel="noopener"><button>iDRAC web UI ↗</button></a></div>
-    <div class="tabs">${TABS.map(([k, l]) => `<a href="#/server/${id}/${k}" class="${k === tab ? "active" : ""}">${l}</a>`).join("")}</div>
+      <a href="https://${esc(s.host)}${s.port !== 443 ? ":" + s.port : ""}/" target="_blank" rel="noopener"><button>${esc(d.bmc_name || "BMC")} web UI ↗</button></a></div>
+    ${x.note ? `<div class="callout info">${esc(x.note)}</div>` : ""}
+    <div class="tabs">${TABS.filter(([k]) => !(k === "edit" && !can("admin")) && !(k === "cli" && !can("operator"))).map(([k, l]) => `<a href="#/server/${id}/${k}" class="${k === tab ? "active" : ""}">${l}</a>`).join("")}</div>
     <div id="tab"></div>`;
   $("#rf").onclick = async () => { $("#rf").disabled = true; await api("POST", `/api/servers/${id}/refresh`).catch(e => toast(e.message, 1)); route(); };
   const T = $("#tab");
@@ -419,7 +428,26 @@ function drawChart(cv, H) {
 }
 
 // ---- console
-function tabConsole(T, id, s, st, x) {
+function tabConsoleGeneric(T, id, s, st, x, d) {
+  const web = `https://${s.host}${s.port !== 443 ? ":" + s.port : ""}/`;
+  T.innerHTML = `<div class="cols"><div class="panel"><h2>Remote control</h2>
+      <p>Opens the ${esc(d.vendor_name)} ${esc(d.bmc_name)}'s own remote console. Sign in there with the same login if it asks.</p>
+      <div class="row"><a href="${esc(d.caps.console_url)}" target="_blank" rel="noopener"><button class="primary" style="font-size:16px;padding:10px 18px">Open ${esc(d.bmc_name)} console ↗</button></a>
+        <a href="${esc(web)}" target="_blank" rel="noopener"><button>${esc(d.bmc_name)} web UI ↗</button></a></div>
+      <ul class="muted" style="font-size:13px;line-height:1.6;margin-top:12px">
+        ${d.vendor === "hpe" ? "<li>iLO's HTML5 console needs an iLO Advanced licence on iLO 4 (iLO 5/6 Standard allows it only during POST).</li>" : ""}
+        ${d.vendor === "supermicro" ? "<li>Older X9/X10 boards only have the Java iKVM (download it from the BMC's Remote Control menu).</li>" : ""}
+        ${d.vendor === "lenovo" ? "<li>XClarity remote console needs an XCC Advanced/Enterprise licence (Standard gives a screen preview only).</li>" : ""}
+        <li>The Hub embeds the console itself only for Dell iDRACs. For other vendors it opens the BMC's own page.</li></ul></div>
+    <div class="panel"><h2>Virtual media</h2>
+      ${d.caps.redfish ? `<div class="row"><input id="iso" placeholder="http://nas/isos/proxmox.iso  or  //share/path.iso" class="grow"><button id="mount">Mount</button><button id="eject">Eject</button></div>
+      <p class="muted" style="font-size:12px">The BMC fetches the image itself. Some need a licence for remote media (iLO Advanced, XCC Advanced).</p>` :
+      `<p class="muted">Needs Redfish - this BMC is being managed over IPMI.</p>`}</div></div>`;
+  const mt = $("#mount"); if (mt) mt.onclick = () => act(id, "media_insert", {url: $("#iso").value.trim()});
+  const ej = $("#eject"); if (ej) ej.onclick = () => act(id, "media_eject");
+}
+function tabConsole(T, id, s, st, x, d) {
+  if (d && d.caps && !d.caps.dell) return tabConsoleGeneric(T, id, s, st, x, d);
   const fw = x.idrac_fw || "";
   const legacy = /^[12]\./.test(fw);                     // iDRAC7 / iDRAC8 firmware is 1.x / 2.x
   const gen = legacy ? (x.idrac_model && /12G/.test(x.idrac_model) ? "iDRAC7" : "iDRAC7/8") : fw ? "iDRAC9" : "iDRAC";
@@ -558,7 +586,7 @@ function tbl(rows, cols) {
   return `<div style="overflow-x:auto"><table><tr>${cols.map(c => `<th>${esc(c[0])}</th>`).join("")}</tr>${rows.map(r => `<tr>${cols.map(c => `<td>${typeof c[1] === "function" ? c[1](r) : esc(r[c[1]] ?? "")}</td>`).join("")}</tr>`).join("")}</table></div>`;
 }
 async function withInventory(T, id, render, refresh) {
-  T.innerHTML = `<div class="panel"><p class="muted">${refresh ? "Reading hardware inventory from the iDRAC over SSH (iDRAC8 can take 30–90 s)…" : "Loading…"}</p></div>`;
+  T.innerHTML = `<div class="panel"><p class="muted">${refresh ? "Reading the hardware inventory from the BMC (older iDRACs can take 30–90 s)…" : "Loading…"}</p></div>`;
   let r;
   try { r = await api("GET", `/api/servers/${id}/inventory${refresh ? "?refresh=1" : ""}`); }
   catch (e) {
@@ -579,7 +607,7 @@ function tabHardware(T, id) {
     B.innerHTML = `<div class="cols">
       <div class="panel"><h2>System</h2><table>
         ${[["Model", S.model], ["Service tag", S.service_tag], ["Express service code", S.express_code], ["Host name", S.host_name], ["Operating system", [S.os_name, S.os_version].filter(Boolean).join(" ")],
-           ["BIOS", S.bios], ["iDRAC firmware", S.idrac_fw], ["Lifecycle Controller", S.lc_version], ["Total memory", S.memory_total], ["iDRAC licence", L?.name], ["Chassis tag", S.chassis !== S.service_tag ? S.chassis : null]]
+           ["BIOS", S.bios], [S.bmc ? S.bmc + " firmware" : "iDRAC firmware", S.bmc_fw || S.idrac_fw], ["Manufacturer", S.manufacturer], ["Lifecycle Controller", S.lc_version], ["Total memory", S.memory_total], ["BMC licence", L?.name], ["Chassis tag", S.chassis !== S.service_tag ? S.chassis : null]]
           .filter(r => r[1]).map(r => `<tr><td class="muted">${r[0]}</td><td>${esc(r[1])}</td></tr>`).join("")}</table>
         ${S.service_tag ? `<p><a href="https://www.dell.com/support/home/en-au/product-support/servicetag/${esc(S.service_tag)}/overview" target="_blank" rel="noopener">Dell support page for ${esc(S.service_tag)} ↗</a> (warranty, manuals, downloads)</p>` : ""}</div>
       <div class="panel"><h2>Processors</h2>${tbl(inv.cpus, [["Socket", "slot"], ["Model", "model"], ["Cores", "cores"], ["Threads", "threads"], ["Speed", "speed"], ["Health", r => hbadge(r.health)]])}
@@ -609,7 +637,7 @@ function tabStorage(T, id) {
 function tabNetwork(T, id, s) {
   withInventory(T, id, async (B, inv) => {
     const n = inv.idrac_net;
-    B.innerHTML = `<div class="cols"><div class="panel"><h2>iDRAC network</h2><table>
+    B.innerHTML = `<div class="cols"><div class="panel"><h2>BMC network</h2><table>
       ${[["IP address", n.ip], ["Subnet mask", n.netmask], ["Gateway", n.gateway], ["DHCP", n.dhcp], ["DNS servers", [n.dns1, n.dns2].filter(x => x && x !== "0.0.0.0").join(", ")],
          ["DNS name", n.dns_name], ["Domain", n.domain], ["MAC address", n.mac], ["Port", n.nic_selection], ["Link", [n.speed && n.speed + " Mb/s", n.duplex].filter(Boolean).join(" ")], ["VLAN", n.vlan === "Enabled" ? "VLAN " + n.vlan_id : n.vlan]]
         .filter(r => r[1]).map(r => `<tr><td class="muted">${r[0]}</td><td class="mono">${esc(r[1])}</td></tr>`).join("")}</table></div>
@@ -624,7 +652,8 @@ function tabNetwork(T, id, s) {
   });
 }
 
-function tabFirmware(T, id) {
+function tabFirmware(T, id, s0, st0, x0, d0) {
+  const dell = !d0 || !d0.caps || d0.caps.dell;
   withInventory(T, id, (B, inv, r) => {
     const fc = r.firmware_check;
     const idrac8 = /^2\./.test(inv.system.idrac_fw || "");
@@ -639,11 +668,13 @@ function tabFirmware(T, id) {
           ["Released", r => esc((r.date || "").replace(/T.*/, ""))], ["", r => r.url && r.status === "update" ? `<a href="${esc(r.url)}" target="_blank" rel="noopener">Download ↗</a>` : ""]]);
     };
     B.innerHTML = `${idrac8 ? `<div class="callout">This is an iDRAC7/8 server. Dell's last iDRAC8 firmware is <b>2.86.86.86</b> (end of support Feb 2024). Updating the iDRAC first makes everything else more reliable — including this Hub's console and API access.</div>` : ""}
-      <div class="panel"><div class="row"><h2 class="grow" style="margin:0">Firmware</h2><span id="fwstate" class="muted"></span><button class="primary" id="fwcheck">Check for updates</button></div>
+      <div class="panel"><div class="row"><h2 class="grow" style="margin:0">Firmware</h2><span id="fwstate" class="muted"></span>${dell ? `<button class="primary" id="fwcheck">Check for updates</button>` : ""}</div>
         <div id="fwtable" style="margin-top:10px"></div>
-        <p class="muted" style="font-size:12px;margin-top:10px">Compared with Dell's official update catalog (downloads.dell.com, the same one Dell's update tools use), matched by system ID, PCI IDs and model. To install: download the .EXE package and upload it in the iDRAC web UI (Maintenance → System Update), or mount it with racadm.</p></div>`;
+        ${dell ? "" : `<p class="muted" style="font-size:12px;margin-top:10px">Installed versions as reported by the ${esc(d0.bmc_name)}. Automatic update checks use Dell's public catalog, so they're Dell-only;
+          for ${esc(d0.vendor_name)} use the vendor's support site${d0.vendor === "hpe" ? " (or HPE's Service Pack for ProLiant)" : d0.vendor === "lenovo" ? " (or Lenovo XClarity Essentials)" : ""}.</p>`}
+        <p class="muted" style="font-size:12px;margin-top:10px" ${dell ? "" : "hidden"}>Compared with Dell's official update catalog (downloads.dell.com, the same one Dell's update tools use), matched by system ID, PCI IDs and model. To install: download the .EXE package and upload it in the iDRAC web UI (Maintenance → System Update), or mount it with racadm.</p></div>`;
     draw(fc);
-    $("#fwcheck").onclick = async () => {
+    if ($("#fwcheck")) $("#fwcheck").onclick = async () => {
       $("#fwcheck").disabled = true; $("#fwstate").textContent = "Checking — the first check downloads Dell's catalog (~20 MB) and reads it, which can take a minute or two…";
       try { const res = await api("POST", `/api/servers/${id}/firmware-check`); draw(res); $("#fwstate").textContent = ""; }
       catch (e) { $("#fwstate").innerHTML = `<span style="color:var(--crit)">${esc(e.message)}</span>`; }
@@ -653,17 +684,25 @@ function tabFirmware(T, id) {
 }
 
 // ---- fans
-async function tabFans(T, id, s, st, x) {
+async function tabFans(T, id, s, st, x, d) {
+  const caps = (d && d.caps) || {fan: true, dell: true};
+  if (!caps.fan) {
+    T.innerHTML = `<div class="cols"><div class="panel"><h2>Fans</h2>
+      <div class="callout info">${esc(caps.fan_note || "This controller doesn't allow fan speeds to be set.")}</div>
+      ${x.fans?.length ? `<table>${x.fans.map(f => `<tr><td>${esc(f.name)}</td><td>${f.reading?.toLocaleString() ?? "—"} ${esc(f.units)}</td><td><span class="badge ${sevClass(f.health)}">${esc(f.health || "")}</span></td></tr>`).join("")}</table>` : `<p class="muted">No fan readings reported.</p>`}</div>
+      <div class="panel"><h2>Temperatures</h2>${(x.temps || []).length ? `<table>${x.temps.map(t => `<tr><td>${esc(t.name)}</td><td style="color:${tempColor(t.c, t.warn || 75, t.crit || 90)}">${t.c}°C</td></tr>`).join("")}</table>` : `<p class="muted">None reported.</p>`}</div></div>`;
+    return;
+  }
   const pol = Object.keys(s.fan_policy || {}).length ? s.fan_policy : {mode: "auto", percent: 30, curve: [[40, 15], [50, 20], [60, 30], [70, 50]], failsafe_c: 80, min_pct: 5};
   const fps = st.fan_policy_state;
   T.innerHTML = `<div class="cols">
     <div class="panel"><h2>Force fan speed now (IPMI)</h2>
-      <p class="muted">Same as <span class="mono">ipmitool raw 0x30 0x30 …</span>. Works on iDRAC7/8 and iDRAC9 before 3.34.34.34. Needs “IPMI over LAN” enabled on the iDRAC.</p>
+      <p class="muted">${caps.dell ? `Same as <span class="mono">ipmitool raw 0x30 0x30 …</span>. Works on iDRAC7/8 and iDRAC9 before 3.34.34.34. Needs “IPMI over LAN” enabled on the iDRAC.` : esc(caps.fan_note || "")}</p>
       <div class="row"><input type="range" min="0" max="100" value="${pol.percent || 30}" id="pct" class="grow"><b id="pctv" style="width:44px">${pol.percent || 30}%</b></div>
       <div class="row" style="margin-top:10px"><button class="primary" id="setfan">Set all fans</button><button id="autofan">Back to automatic</button></div>
       <div class="callout">Manual speed stays until you hand back control or the iDRAC resets. Watch temps — the hub's failsafe only runs when a fan policy (right) is active.</div>
-      <h3>Third-party PCIe cooling response (13G)</h3>
-      <div class="row"><button id="pcieoff">Disable (quieter)</button><button id="pcieon">Enable (default)</button></div>
+      ${caps.dell ? `<h3>Third-party PCIe cooling response (13G)</h3>
+      <div class="row"><button id="pcieoff">Disable (quieter)</button><button id="pcieon">Enable (default)</button></div>` : ""}
       ${x.fans?.length ? `<h3>Current fans</h3><table>${x.fans.map(f => `<tr><td>${esc(f.name)}</td><td>${f.reading?.toLocaleString()} ${esc(f.units)}</td></tr>`).join("")}</table>` :
         `<div class="callout info">This iDRAC reports no fans. On an FX2s, the fans belong to the chassis — add the CMC's IP and use racadm on it (Command line tab).</div>`}
     </div>
@@ -677,15 +716,15 @@ async function tabFans(T, id, s, st, x) {
         <div class="grow"><label>Minimum %</label><input type="number" id="minp" value="${pol.min_pct ?? 5}"></div></div>
       <div style="margin-top:12px"><button class="primary" id="savepol">Save policy</button></div>
     </div>
-    <div class="panel"><h2>Thermal settings <span class="badge" id="thvia"></span></h2>
+    ${caps.dell ? `<div class="panel"><h2>Thermal settings <span class="badge" id="thvia"></span></h2>
       <p class="muted">Dell's supported fan tuning: minimum fan speed, fan speed offset and thermal profile. Works on iDRAC9 (via Redfish) and iDRAC7/8 (via racadm over SSH). Use these instead of manual speeds on iDRAC9 3.34+.</p>
-      <div id="therm" class="muted">Loading…</div></div>
+      <div id="therm" class="muted">Loading…</div></div>` : ""}
   </div>`;
   $("#pct").oninput = e => $("#pctv").textContent = e.target.value + "%";
   $("#setfan").onclick = () => { const p = +$("#pct").value; act(id, "fan_manual", {percent: p}, p < 15 ? `Set all fans to ${p}%? Very low speeds can overheat a loaded server.` : null); };
   $("#autofan").onclick = () => act(id, "fan_auto");
-  $("#pcieoff").onclick = () => act(id, "pcie_cooling", {enabled: false});
-  $("#pcieon").onclick = () => act(id, "pcie_cooling", {enabled: true});
+  if (caps.dell) { $("#pcieoff").onclick = () => act(id, "pcie_cooling", {enabled: false});
+    $("#pcieon").onclick = () => act(id, "pcie_cooling", {enabled: true}); }
   let curve = pol.curve.map(p => [...p]);
   const drawCurve = () => { $("#curve").innerHTML = curve.map((p, i) => `<div class="curve-row"><input type="number" value="${p[0]}" data-i="${i}" data-k="0" placeholder="°C"><input type="number" value="${p[1]}" data-i="${i}" data-k="1" placeholder="%"><button data-del="${i}">✕</button></div>`).join("");
     $("#curve").querySelectorAll("input").forEach(inp => inp.oninput = () => curve[inp.dataset.i][inp.dataset.k] = +inp.value);
@@ -698,7 +737,7 @@ async function tabFans(T, id, s, st, x) {
     const body = {mode: $("#mode").value, percent: +$("#spct").value, curve, failsafe_c: +$("#fs").value, min_pct: +$("#minp").value};
     try { const r = await api("PUT", `/api/servers/${id}/fan-policy`, body); toast("Policy saved. " + (r.state?.msg || "")); route(); } catch (e) { toast(e.message, 1); }
   };
-  try {
+  if (caps.dell) try {
     const th = await api("GET", `/api/servers/${id}/thermal`);
     const keys = Object.keys(th.current);
     $("#thvia").textContent = th.via === "racadm" ? "via racadm" : "via Redfish";
@@ -729,40 +768,47 @@ function tabPower(T, id, s, st, x) {
     <div class="panel"><h2>Boot</h2><label>Next boot only</label>
       <div class="row"><select id="bt" class="grow">${(x.boot_targets || []).map(b => `<option>${esc(b)}</option>`).join("")}</select><button id="setbt">Set</button></div>
       <p class="muted" style="font-size:12px">Pxe = network boot · Cd = virtual/physical CD (mount ISO on the Console tab) · BiosSetup = F2</p></div>
-    <div class="panel"><h2>Identify & iDRAC</h2>
+    <div class="panel"><h2>Identify & BMC</h2>
       <div class="row"><button id="idon">Blink identify LED</button><button id="idoff">LED off</button></div>
-      <div class="row" style="margin-top:10px"><button class="danger" id="idr">Restart iDRAC</button><button class="danger" id="csel">Clear event log</button></div>
-      <p class="muted" style="font-size:12px">Restarting the iDRAC doesn't affect the running host.</p></div></div>`;
+      <div class="row" style="margin-top:10px"><button class="danger" id="idr">Restart BMC</button><button class="danger" id="csel">Clear event log</button></div>
+      <p class="muted" style="font-size:12px">Restarting the management controller doesn't affect the running host.</p></div></div>`;
   T.querySelectorAll("[data-r]").forEach(b => b.onclick = () => act(id, "power", {reset_type: b.dataset.r},
     `Send <b>${esc(label[b.dataset.r] || b.dataset.r)}</b> to ${esc(s.name)}?${risky.includes(b.dataset.r) ? " This is like pulling the plug — unsaved data on the host can be lost." : ""}`));
   $("#setbt").onclick = () => act(id, "boot_once", {target: $("#bt").value});
   $("#idon").onclick = () => act(id, "identify", {on: true});
   $("#idoff").onclick = () => act(id, "identify", {on: false});
-  $("#idr").onclick = () => act(id, "idrac_reset", {}, "Restart the iDRAC? It will be unreachable for a few minutes.");
+  $("#idr").onclick = () => act(id, "idrac_reset", {}, "Restart the management controller (iDRAC/iLO/BMC)? It will be unreachable for a few minutes.");
   $("#csel").onclick = () => act(id, "clear_sel", {}, "Clear the system event log? This cannot be undone.");
 }
 
 // ---- command line
 const RACADM_EX = ["getsysinfo", "getsensorinfo", "get iDRAC.ThermalSettings", "get System.ThermalSettings", "serveraction powerstatus", "getsel -i", "lclog view -n 10", "get iDRAC.NIC", "getversion", "jobqueue view"];
 const IPMI_EX = ["sdr elist full", "sensor list", "chassis status", "sel list last 20", "mc info", "lan print 1", "raw 0x30 0x30 0x01 0x01"];
-function tabCli(T, id) {
-  T.innerHTML = `<div class="cols">
-    <div class="panel"><h2>racadm (over SSH)</h2>
+function tabCli(T, id, s, st, x, d) {
+  const dell = !d || !d.caps || d.caps.dell;
+  const sshEx = {hpe: ["show /system1", "show /map1/firmware1", "power"], lenovo: ["syshealth", "fans", "temps", "volts"],
+                 supermicro: ["show /system1", "show /system1/sensors1"]}[d?.vendor] || ["help"];
+  T.innerHTML = `<div class="callout info">Raw commands need an <b>admin</b> account and ask you to confirm your password and 2FA code.</div><div class="cols">
+    ${dell ? `<div class="panel"><h2>racadm (over SSH)</h2>
       <div class="chips">${RACADM_EX.map(c => `<span class="chip" data-rc="${esc(c)}">${esc(c)}</span>`).join("")}</div>
       <form id="rf_" class="row" style="margin-top:10px"><span class="mono">racadm</span><input id="rc" class="grow mono" placeholder="getsysinfo"><button class="primary">Run</button></form>
-      <pre class="out" id="rco">Output appears here.</pre></div>
+      <pre class="out" id="rco">Output appears here.</pre></div>` :
+    `<div class="panel"><h2>${esc(d.bmc_name)} command line (SSH)</h2>
+      <div class="chips">${sshEx.map(c => `<span class="chip" data-rc="${esc(c)}">${esc(c)}</span>`).join("")}</div>
+      <form id="rf_" class="row" style="margin-top:10px"><input id="rc" class="grow mono" placeholder="${esc(sshEx[0])}"><button class="primary">Run</button></form>
+      <pre class="out" id="rco">Output appears here.</pre></div>`}
     <div class="panel"><h2>ipmitool (lanplus)</h2>
       <div class="chips">${IPMI_EX.map(c => `<span class="chip" data-ic="${esc(c)}">${esc(c)}</span>`).join("")}</div>
       <form id="if_" class="row" style="margin-top:10px"><span class="mono">ipmitool</span><input id="ic" class="grow mono" placeholder="sdr elist full"><button class="primary">Run</button></form>
       <pre class="out" id="ico">Host, user and password are added automatically.</pre></div>
     <div class="panel" style="grid-column:1/-1"><h2>Redfish explorer</h2>
       <div class="row"><select id="rm" style="width:110px"><option>GET</option><option>PATCH</option><option>POST</option><option>DELETE</option></select>
-        <input id="rp" class="grow mono" value="/redfish/v1/Systems/System.Embedded.1"><button class="primary" id="rgo">Send</button></div>
+        <input id="rp" class="grow mono" value="${dell ? "/redfish/v1/Systems/System.Embedded.1" : "/redfish/v1/Systems"}"><button class="primary" id="rgo">Send</button></div>
       <textarea id="rb" rows="4" placeholder='JSON body for PATCH/POST, e.g. {"Attributes":{"ThermalSettings.1.MinimumFanSpeed":20}}' style="margin-top:8px"></textarea>
       <pre class="out" id="ro"></pre></div></div>`;
   const run = async (kind, input, out) => {
     const v = input.value.trim(); if (!v) return; out.textContent = "Running…";
-    try { const r = await api("POST", `/api/servers/${id}/action`, kind === "racadm" ? {action: "racadm", params: {command: v}} : {action: "ipmi", params: {args: v}});
+    try { const r = await api("POST", `/api/servers/${id}/action`, kind === "racadm" ? (dell ? {action: "racadm", params: {command: v}} : {action: "ssh", params: {command: v}}) : {action: "ipmi", params: {args: v}});
       out.textContent = r.output || "(no output)"; } catch (e) { out.textContent = "Error: " + e.message; } };
   T.querySelectorAll("[data-rc]").forEach(c => c.onclick = () => { $("#rc").value = c.dataset.rc; run("racadm", $("#rc"), $("#rco")); });
   T.querySelectorAll("[data-ic]").forEach(c => c.onclick = () => { $("#ic").value = c.dataset.ic; });

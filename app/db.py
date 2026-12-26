@@ -45,6 +45,10 @@ with _lock:
     _conn.executescript(SCHEMA)
     _conn.execute("PRAGMA journal_mode=WAL")
     _conn.execute("PRAGMA secure_delete=ON")       # deleted secrets are overwritten, not left in free pages
+    scols = {r[1] for r in _conn.execute("PRAGMA table_info(servers)")}
+    for c, decl in (("vendor", "TEXT DEFAULT ''"), ("protocol", "TEXT DEFAULT 'auto'"), ("ipmi_port", "INTEGER DEFAULT 623")):
+        if c not in scols:
+            _conn.execute(f"ALTER TABLE servers ADD COLUMN {c} {decl}")
     cols = {r[1] for r in _conn.execute("PRAGMA table_info(audit)")}
     for c in ("user", "ip"):
         if c not in cols:

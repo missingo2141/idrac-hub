@@ -1,16 +1,17 @@
-"""Background polling of every saved iDRAC + fan-policy enforcement."""
+"""Background polling of every saved BMC (Redfish, or plain IPMI when there is no Redfish) + fan policies."""
 import asyncio
 import json
 import time
 from collections import deque
 
-from . import db, ipmi
+from . import db, ipmi, vendors
 from .crypto import decrypt
 from .redfish import RedfishClient
 
 clients: dict[int, RedfishClient] = {}
 status: dict[int, dict] = {}
 history: dict[int, deque] = {}
+proto_seen: dict[int, dict] = {}   # sid -> {"proto": "redfish"|"ipmi", "redfish_retry": ts}
 fan_state: dict[int, dict] = {}   # what the hub last applied: {"pct": int|None, "at": ts, "failsafe": bool}
 _wake = asyncio.Event()
 
@@ -106,36 +107,76 @@ async def apply_fan_policy(row, temp):
     mode = pol.get("mode", "auto")
     st = fan_state.setdefault(row["id"], {"pct": None, "at": 0, "failsafe": False, "msg": ""})
     host, user, pw = creds(row)
+    v = vendor_of(row)
+    if mode != "auto" and not vendors.info(v)["fan"]:
+        st["msg"] = f"Fan policy ignored: {vendors.info(v)['name']} {vendors.info(v)['bmc']} has no supported fan control"
+        return
     try:
         if mode == "auto":
             if st["pct"] is not None:  # we were forcing fans; give control back
-                await ipmi.fan_auto(host, user, pw)
+                await ipmi.fan_release(v, host, user, pw)
                 st.update(pct=None, at=time.time(), failsafe=False, msg="Returned to automatic")
             return
         failsafe = float(pol.get("failsafe_c", 80))
         if temp is None or temp >= failsafe:
             if st["pct"] is not None or not st["failsafe"]:
-                await ipmi.fan_auto(host, user, pw)
+                await ipmi.fan_release(v, host, user, pw)
             st.update(pct=None, at=time.time(), failsafe=True,
                       msg=f"FAILSAFE: {'no temperature reading' if temp is None else f'{temp}°C ≥ {failsafe}°C'}"
-                          " — iDRAC automatic control")
+                          " — BMC automatic control")
             return
         target = int(pol.get("percent", 30)) if mode == "static" else int(round(curve_pct(pol.get("curve", []), temp) or 30))
         target = max(int(pol.get("min_pct", 5)), min(100, target))
         # resend when the target moves ≥3% or every 5 minutes (iDRAC can revert after a reset)
         if st["pct"] is None or abs(st["pct"] - target) >= 3 or time.time() - st["at"] > 300:
-            await ipmi.fan_manual(host, user, pw, target)
+            await ipmi.fan_set(v, host, user, pw, target)
             st.update(pct=target, at=time.time(), failsafe=False, msg=f"{mode}: {target}% at {temp}°C")
     except Exception as e:
         st["msg"] = f"Fan policy error: {e}"
+
+
+def vendor_of(row):
+    """Detected vendor (from the last poll), else the saved one."""
+    d = (status.get(row["id"]) or {}).get("data") or {}
+    return d.get("vendor") or row.get("vendor") or "other"
+
+
+async def fetch_summary(row):
+    """Redfish first (richer); plain IPMI for BMCs without it. 'auto' remembers what worked and re-tries
+    Redfish every 10 minutes in case it gets switched on."""
+    sid, proto = row["id"], (row.get("protocol") or "auto")
+    seen = proto_seen.setdefault(sid, {"proto": None, "redfish_retry": 0})
+    host, user, pw = creds(row)
+    redfish_err = None
+    if proto == "redfish" or (proto == "auto" and (seen["proto"] != "ipmi" or time.time() > seen["redfish_retry"])):
+        try:
+            c = await client_for(row)
+            d = await asyncio.wait_for(c.summary(), 60)
+            seen["proto"] = "redfish"
+            return d
+        except Exception as e:
+            redfish_err = e
+            if proto == "redfish":
+                raise
+    try:
+        d = await asyncio.wait_for(ipmi.summary(host, user, pw, row.get("ipmi_port") or 623), 90)
+        seen.update(proto="ipmi", redfish_retry=time.time() + 600)
+        if redfish_err:
+            d["note"] = f"No Redfish ({str(redfish_err)[:120]}) - using IPMI"
+        return d
+    except Exception as e:
+        if redfish_err and seen["proto"] != "ipmi":
+            raise redfish_err          # the Redfish error is usually the more useful one
+        raise e
 
 
 async def poll_one(row):
     sid = row["id"]
     prev = status.get(sid, {})
     try:
-        c = await client_for(row)
-        d = await asyncio.wait_for(c.summary(), 60)
+        d = await fetch_summary(row)
+        if d.get("vendor") and d["vendor"] != row.get("vendor"):
+            db.execute("UPDATE servers SET vendor=? WHERE id=?", (d["vendor"], sid))
         temp = _cpu_temp(d["temps"])
         issues = build_issues(d)
         from . import inventory
@@ -165,8 +206,8 @@ async def poll_one(row):
         st = fan_state.get(sid)
         if st and st.get("pct") is not None:
             try:
-                await ipmi.fan_auto(*creds(row))
-                st.update(pct=None, failsafe=True, msg="FAILSAFE: iDRAC unreachable via Redfish")
+                await ipmi.fan_release(vendor_of(row), *creds(row))
+                st.update(pct=None, failsafe=True, msg="FAILSAFE: BMC unreachable")
             except Exception:
                 pass
 

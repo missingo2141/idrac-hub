@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import consolecheck, db, discovery, firmware, inventory, ipmi, kvmproxy, legacyweb, net, poller, ssh, updates, vnccheck
+from . import consolecheck, db, vendors, discovery, firmware, inventory, ipmi, kvmproxy, legacyweb, net, poller, ssh, updates, vnccheck
 from . import auth, crypto
 from .crypto import decrypt, encrypt
 from .redfish import RedfishClient, RedfishError
@@ -533,6 +533,26 @@ class ServerIn(BaseModel):
     notes: str = ""
     ssh_port: int = 22
     vnc_port: int = 5901
+    protocol: str = "auto"      # auto | redfish | ipmi
+    ipmi_port: int = 623
+
+
+def _check_server_in(body):
+    import ipaddress
+    h = body.host.strip()
+    if not h or len(h) > 253 or any(ch in h for ch in " /\\@?#<>\"'"):
+        raise HTTPException(400, "Enter an IP address or host name")
+    try:
+        ipaddress.ip_address(h)
+    except ValueError:
+        if not all(part and len(part) < 64 and part.replace("-", "").isalnum() for part in h.split(".")):
+            raise HTTPException(400, "Enter an IP address or host name")
+    for name, v in (("port", body.port), ("SSH port", body.ssh_port), ("VNC port", body.vnc_port), ("IPMI port", body.ipmi_port)):
+        if not 1 <= int(v) <= 65535:
+            raise HTTPException(400, f"Bad {name}")
+    if body.protocol not in ("auto", "redfish", "ipmi"):
+        raise HTTPException(400, "Protocol must be auto, redfish or ipmi")
+    body.host = h
 
 
 def public(row):
@@ -554,16 +574,34 @@ async def test_server(body: ServerIn):
     pw = body.password
     if pw is None:
         raise HTTPException(400, "Password required")
-    c = RedfishClient(body.host, body.username, pw, body.port)
-    try:
-        await c.ids()
-        s = await c.get(c.system_uri)
-        return {"ok": True, "model": s.get("Model"), "service_tag": s.get("SKU"), "power": s.get("PowerState")}
-    except Exception as e:
-        steps = await net.diagnose(body.host, body.port, body.username, pw, body.ssh_port)
-        return {"ok": False, "error": str(e) if isinstance(e, RedfishError) else net.describe(e), "steps": steps}
-    finally:
-        await c.close()
+    _check_server_in(body)
+    rf_err = None
+    if body.protocol != "ipmi":
+        c = RedfishClient(body.host, body.username, pw, body.port)
+        try:
+            await c.ids()
+            s = await c.get(c.system_uri)
+            v, bmc, fw = await c.detect(system=s)
+            return {"ok": True, "protocol": "redfish", "model": s.get("Model"), "service_tag": s.get("SKU") or s.get("SerialNumber"),
+                    "power": s.get("PowerState"), "vendor": v, "vendor_name": vendors.info(v)["name"], "bmc": bmc, "bmc_fw": fw}
+        except Exception as e:
+            rf_err = str(e) if isinstance(e, RedfishError) else net.describe(e)
+        finally:
+            await c.close()
+    if body.protocol != "redfish":
+        try:
+            d = await ipmi.summary(body.host, body.username, pw, body.ipmi_port)
+            return {"ok": True, "protocol": "ipmi", "model": d.get("model"), "service_tag": d.get("serial"),
+                    "power": d.get("power_state"), "vendor": d["vendor"], "vendor_name": vendors.info(d["vendor"])["name"],
+                    "bmc": d["bmc_name"], "bmc_fw": d.get("bmc_fw"),
+                    "note": f"No Redfish ({rf_err}) - will use IPMI" if rf_err else None}
+        except Exception as e:
+            ipmi_err = str(e)
+    else:
+        ipmi_err = None
+    steps = await net.diagnose(body.host, body.port, body.username, pw, body.ssh_port)
+    return {"ok": False, "error": " / ".join(x for x in (f"Redfish: {rf_err}" if rf_err else "",
+                                                        f"IPMI: {ipmi_err}" if ipmi_err else "") if x), "steps": steps}
 
 
 class DiagIn(BaseModel):
@@ -611,13 +649,14 @@ def list_servers():
 def add_server(body: ServerIn):
     if not body.password:
         raise HTTPException(400, "Password required")
+    _check_server_in(body)
     if db.q("SELECT id FROM servers WHERE host=? AND port=?", (body.host, body.port), one=True):
         raise HTTPException(409, f"{body.host} is already saved")
     sid = db.execute(
-        "INSERT INTO servers(name,host,port,username,password_enc,group_name,notes,ssh_port,vnc_port,created)"
-        " VALUES(?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO servers(name,host,port,username,password_enc,group_name,notes,ssh_port,vnc_port,protocol,ipmi_port,created)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
         (body.name or body.host, body.host, body.port, body.username, encrypt(body.password), body.group_name,
-         body.notes, body.ssh_port, body.vnc_port, time.time()))
+         body.notes, body.ssh_port, body.vnc_port, body.protocol, body.ipmi_port, time.time()))
     db.audit(sid, "add", body.host)
     poller.wake()
     return {"id": sid}
@@ -626,11 +665,14 @@ def add_server(body: ServerIn):
 @app.put("/api/servers/{sid}", dependencies=[Depends(require_auth)])
 async def edit_server(sid: int, body: ServerIn):
     row = get_row(sid)
+    _check_server_in(body)
     pw_enc = encrypt(body.password) if body.password else row["password_enc"]
     db.execute("UPDATE servers SET name=?,host=?,port=?,username=?,password_enc=?,group_name=?,notes=?,"
-               "ssh_port=?,vnc_port=? WHERE id=?",
+               "ssh_port=?,vnc_port=?,protocol=?,ipmi_port=? WHERE id=?",
                (body.name or body.host, body.host, body.port, body.username, pw_enc, body.group_name, body.notes,
-                body.ssh_port, body.vnc_port, sid))
+                body.ssh_port, body.vnc_port, body.protocol, body.ipmi_port, sid))
+    poller.proto_seen.pop(sid, None)
+    db.audit(sid, "edit", body.host + (" (new password)" if body.password else ""))
     await poller.drop_client(sid)
     poller.wake()
     return {"ok": True}
@@ -641,7 +683,7 @@ async def delete_server(sid: int):
     row = get_row(sid)
     if poller.fan_state.get(sid, {}).get("pct") is not None:
         try:
-            await ipmi.fan_auto(*poller.creds(row))
+            await ipmi.fan_release(poller.vendor_of(row), *poller.creds(row))
         except Exception:
             pass
     db.execute("DELETE FROM servers WHERE id=?", (sid,))
@@ -664,6 +706,8 @@ def dashboard():
             "power_state": d.get("power_state"), "health": d.get("health"), "model": d.get("model"),
             "service_tag": d.get("service_tag"), "watts": (d.get("power") or {}).get("watts"),
             "fans": d.get("fans", []), "idrac_fw": d.get("idrac_fw"),
+            "vendor": d.get("vendor") or r.get("vendor") or None, "bmc_name": d.get("bmc_name"),
+            "bmc_fw": d.get("bmc_fw"), "protocol": d.get("protocol"),
             "fan_policy_state": s.get("fan_policy_state"),
             "raid": (inventory.cached(r["id"]) or {}).get("raid_summary"),
             "updates": (json.loads(db.get_setting(f"fw:{r['id']}") or "null") or {}).get("updates"),
@@ -681,7 +725,16 @@ def server_detail(sid: int):
     fw = (st.get("data") or {}).get("idrac_fw") or sysinv.get("idrac_fw") or db.get_setting(f"fwhint:{sid}")
     if (st.get("data") or {}).get("idrac_fw"):
         db.set_setting(f"fwhint:{sid}", st["data"]["idrac_fw"]) if db.get_setting(f"fwhint:{sid}") != st["data"]["idrac_fw"] else None
-    return {"server": public(row), "status": st or None, "idrac_fw": fw,
+    v = poller.vendor_of(row)
+    vi = vendors.info(v)
+    d = st.get("data") or {}
+    return {"server": public(row), "status": st or None, "idrac_fw": fw if v in ("dell", "other") else None,
+            "vendor": v, "vendor_name": vi["name"], "bmc_name": d.get("bmc_name") or vi["bmc"],
+            "protocol": d.get("protocol"),
+            "caps": {"fan": bool(vi["fan"]) and d.get("protocol") != "none", "fan_note": vendors.fan_note(v),
+                     "screenshot": vi["screenshot"], "console": vi["console"], "dell": v == "dell",
+                     "console_url": vendors.console_url(v, row["host"], row["port"]),
+                     "redfish": d.get("protocol") == "redfish"},
             "history": list(poller.history.get(sid, []))}
 
 
@@ -700,8 +753,31 @@ FAN_HELP_IDRAC9 = ("This iDRAC rejected the raw fan command. Dell blocked manual
 async def do_action(row, action: str, p: dict):
     sid = row["id"]
     host, user, pw = poller.creds(row)
-    c = await poller.client_for(row)
+    data = (poller.status.get(sid) or {}).get("data") or {}
+    vendor = poller.vendor_of(row)
+    v = vendors.info(vendor)
+    use_ipmi = data.get("protocol") == "ipmi" or row.get("protocol") == "ipmi"
+    iport = row.get("ipmi_port") or 623
+
+    async def ipmi_op(**o):
+        return (await ipmi.ops(host, user, pw, [o], iport))[0]
     try:
+        if use_ipmi and action in ("power", "identify", "boot_once", "idrac_reset", "clear_sel"):
+            if action == "power":
+                st = ipmi.IPMI_POWER.get(p["reset_type"])
+                if not st:
+                    raise HTTPException(400, f"{p['reset_type']} isn't available over IPMI")
+                await ipmi_op(op="power", state=st); return f"Power action {p['reset_type']} sent (IPMI)"
+            if action == "identify":
+                await ipmi_op(op="identify", on=bool(p.get("on", True)), duration=None if p.get("on", True) else 0)
+                return f"Identify LED {'on' if p.get('on', True) else 'off'}"
+            if action == "boot_once":
+                await ipmi_op(op="bootdev", dev=ipmi.IPMI_BOOT.get(p["target"], "default")); return f"Next boot: {p['target']} (once)"
+            if action == "idrac_reset":
+                await ipmi_op(op="reset_bmc"); return f"{v['bmc']} restarting (takes a few minutes)"
+            if action == "clear_sel":
+                await ipmi_op(op="clear_sel"); return "System event log cleared"
+        c = await poller.client_for(row)
         if action == "power":
             await c.reset(p["reset_type"]); return f"Power action {p['reset_type']} sent"
         if action == "identify":
@@ -709,31 +785,35 @@ async def do_action(row, action: str, p: dict):
         if action == "boot_once":
             await c.boot_once(p["target"]); return f"Next boot: {p['target']} (once)"
         if action == "idrac_reset":
-            await c.reset_idrac(); return "iDRAC restarting (takes ~2-4 min)"
+            await c.reset_idrac(); return f"{v['bmc']} restarting (takes ~2-4 min)"
         if action == "clear_sel":
             await c.clear_sel(); return "System event log cleared"
+        if action in ("fan_manual", "fan_auto") and not v["fan"]:
+            raise HTTPException(400, vendors.fan_note(vendor))
         if action == "fan_manual":
             try:
-                return await ipmi.fan_manual(host, user, pw, int(p["percent"]))
+                return await ipmi.fan_set(vendor, host, user, pw, int(p["percent"]))
             except ipmi.IPMIError as e:
-                if "privilege" in str(e).lower() or "0xd4" in str(e).lower():
+                if vendor == "dell" and ("privilege" in str(e).lower() or "0xd4" in str(e).lower()):
                     raise HTTPException(400, FAN_HELP_IDRAC9)
                 raise
         if action == "fan_auto":
-            msg = await ipmi.fan_auto(host, user, pw)
+            msg = await ipmi.fan_release(vendor, host, user, pw)
             poller.fan_state.pop(sid, None)
             return msg
+        if action in ("pcie_cooling", "thermal", "racadm") and vendor != "dell":
+            raise HTTPException(400, "That's a Dell iDRAC feature.")
         if action == "pcie_cooling":
             return await ipmi.pcie_cooling_response(host, user, pw, bool(p.get("enabled")))
         if action == "thermal":
             if p.get("via") == "racadm":
                 outs = []
-                for k, v in p["attributes"].items():
+                for k, val in p["attributes"].items():
                     name = k.split(".")[-1]
                     if not name.replace("_", "").isalnum():
                         raise HTTPException(400, f"Bad attribute name {k}")
                     out = await ssh.run(host, row["ssh_port"], user, pw,
-                                        f"racadm set System.ThermalSettings.{name} {shlex.quote(str(v))}")
+                                        f"racadm set System.ThermalSettings.{name} {shlex.quote(str(val))}")
                     outs.append(f"{name}: {out.strip()}")
                     if "ERROR" in out.upper():
                         raise HTTPException(400, "\n".join(outs))
@@ -746,6 +826,8 @@ async def do_action(row, action: str, p: dict):
             if not cmd.startswith("racadm"):
                 cmd = "racadm " + cmd
             return await ssh.run(host, row["ssh_port"], user, pw, cmd)
+        if action == "ssh":
+            return await ssh.run(host, row["ssh_port"], user, pw, p["command"])
         if action == "media_insert":
             await c.insert_media(p["url"]); return f"Virtual media mounted: {p['url']}"
         if action == "media_eject":
@@ -1290,12 +1372,13 @@ async def get_inventory(sid: int, refresh: bool = False):
     if refresh or not inv:
         try:
             inv = await inventory.collect(row)
-        except ssh.SSHError as e:
+        except Exception as e:
+            msg = str(e) or e.__class__.__name__
             if inv:
-                inv = dict(inv, refresh_error=str(e))
+                inv = dict(inv, refresh_error=msg)
             else:
-                raise HTTPException(400, f"Couldn't read the inventory over SSH: {e}. The hardware, RAID and "
-                                         "firmware views use racadm over SSH - make sure SSH is enabled on the iDRAC.")
+                raise HTTPException(400, f"Couldn't read the hardware inventory: {msg}. Dell iDRACs use racadm over SSH "
+                                         "(with Redfish as a fallback); other BMCs use Redfish.")
     fw = db.get_setting(f"fw:{sid}")
     return {"inventory": inv, "firmware_check": json.loads(fw) if fw else None, "running": inventory.is_running(sid)}
 

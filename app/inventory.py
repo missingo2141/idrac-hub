@@ -4,6 +4,7 @@ Collected: system info, iDRAC network settings, licence, CPUs, memory, PSUs, NIC
 RAID controllers / virtual disks / physical disks / batteries, and the firmware list.
 Results are cached in the database because hwinventory can take a minute on older iDRACs.
 """
+import asyncio
 import json
 import re
 import time
@@ -376,10 +377,11 @@ async def collect(row, sections=None):
     sid = row["id"]
     if sid in _running:
         return await _running[sid]
-    import asyncio
     from .crypto import decrypt
 
-    async def work():
+    from . import poller
+
+    async def racadm():
         cmds = COMMANDS if not sections else {k: COMMANDS[k] for k in sections}
         out = await ssh.run_many(row["host"], row["ssh_port"], row["username"], decrypt(row["password_enc"]),
                                  cmds.values(), timeout=180, background=True)
@@ -387,8 +389,44 @@ async def collect(row, sections=None):
         if all(v.startswith("ERROR: ") for v in raw.values()):
             raise ssh.SSHError(next(iter(raw.values()))[7:])
         inv = normalise(raw)
-        db.set_setting(f"inv:{sid}", json.dumps(inv))
+        inv["source"] = "racadm"
         return inv
+
+    async def redfish():
+        from . import rfinventory
+        c = await poller.client_for(row)
+        return await asyncio.wait_for(rfinventory.collect(c), 240)
+
+    async def ipmi_fru():
+        from . import ipmi
+        host, user, pw = poller.creds(row)
+        fru = (await ipmi.ops(host, user, pw, [{"op": "fru"}], row.get("ipmi_port") or 623))[0]
+        d = (poller.status.get(sid) or {}).get("data") or {}
+        return {"collected": time.time(), "source": "ipmi", "errors": [], "license": None, "idrac_net": {},
+                "system": {"model": d.get("model"), "manufacturer": d.get("manufacturer"), "serial": d.get("serial"),
+                           "service_tag": d.get("service_tag"), "bmc": d.get("bmc_name"), "bmc_fw": d.get("bmc_fw")},
+                "cpus": [], "memory": [], "psus": [], "nics": [], "pcie": [], "firmware": [],
+                "fru": {k: {kk: str(vv) for kk, vv in (v or {}).items()} for k, v in fru.items()},
+                "storage": {"controllers": [], "vdisks": [], "pdisks": [], "batteries": []}, "issues": [],
+                "raid_summary": None}
+
+    async def work():
+        d = (poller.status.get(sid) or {}).get("data") or {}
+        vendor = d.get("vendor") or row.get("vendor") or ""
+        proto = d.get("protocol") or row.get("protocol") or "auto"
+        order = ([ipmi_fru] if proto == "ipmi" else
+                 [racadm, redfish] if vendor in ("dell", "") else [redfish])
+        last = None
+        for fn in order:
+            try:
+                inv = await fn()
+                if last:
+                    inv.setdefault("errors", []).append(f"{order[0].__name__} failed ({last}); used {fn.__name__}")
+                db.set_setting(f"inv:{sid}", json.dumps(inv))
+                return inv
+            except Exception as e:
+                last = e
+        raise last
 
     task = asyncio.ensure_future(work())
     _running[sid] = task

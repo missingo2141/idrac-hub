@@ -152,3 +152,79 @@ async def sensors(host, user, pw):
 def parse_temp(reading: str):
     m = re.search(r"(-?\d+(?:\.\d+)?)\s*degrees C", reading)
     return float(m.group(1)) if m else None
+
+
+# ---- standard IPMI for any vendor (python -m app.ipmi_ops in a fresh process) ----
+def _ops_sync(host, user, password, ops, port, timeout):
+    job = json.dumps({"host": host, "user": user, "port": port, "ops": ops})
+    env = dict(os.environ, IPMI_PASSWORD=password)
+    try:
+        p = subprocess.run([sys.executable, "-m", "app.ipmi_ops"], input=job.encode(), capture_output=True,
+                           env=env, cwd=ROOT, timeout=timeout,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired:
+        raise IPMIError("IPMI timed out - is IPMI over LAN enabled on the BMC?")
+    try:
+        r = json.loads(p.stdout.decode(errors="replace").strip().splitlines()[-1])
+    except Exception:
+        raise IPMIError("IPMI helper failed: " + (p.stderr.decode(errors="replace").strip()[-400:] or "no output"))
+    if r.get("ok"):
+        return r["results"]
+    if r.get("kind") == "connect":
+        raise IPMIError(f"{r.get('error')}. Check IPMI over LAN is enabled on the BMC and the user has "
+                        "Administrator (or Operator) privilege.")
+    raise IPMIError(r.get("error", "unknown error"))
+
+
+async def ops(host, user, password, op_list, port=623, timeout=90):
+    async with _lock(host):
+        return await asyncio.to_thread(_ops_sync, host, user, password, op_list, port, timeout)
+
+
+async def summary(host, user, password, port=623):
+    """Poll a BMC over plain IPMI; same shape as RedfishClient.summary()."""
+    from . import vendors
+    d = (await ops(host, user, password, [{"op": "summary"}], port))[0]
+    dev = d.pop("device", {}) or {}
+    v = vendors.IPMI_MFR.get(dev.get("manufacturer_id")) or vendors.match(d.get("manufacturer")) or "other"
+    d.update({
+        "vendor": v, "bmc_name": vendors.info(v)["bmc"] + " (IPMI)", "bmc_fw": dev.get("fw"),
+        "bmc_model": f"IPMI {dev.get('ipmi_version', '2.0')}", "protocol": "ipmi",
+        "idrac_fw": dev.get("fw") if v == "dell" else None, "idrac_model": None,
+        "reset_types": ["On", "ForceOff", "GracefulShutdown", "ForceRestart", "PowerCycle"],
+        "boot_targets": ["None", "Pxe", "Hdd", "Cd", "BiosSetup"], "rollups": {},
+        "led": None, "hostname": None, "bios": None, "cpu": None, "mem_gib": None,
+    })
+    return d
+
+
+IPMI_POWER = {"On": "on", "ForceOff": "off", "GracefulShutdown": "shutdown", "ForceRestart": "reset",
+              "PowerCycle": "boot", "GracefulRestart": "reset"}
+IPMI_BOOT = {"Pxe": "network", "Hdd": "hd", "Cd": "optical", "BiosSetup": "setup", "None": "default",
+             "UefiShell": "default"}
+
+
+# ---- Supermicro fan control (X10/X11/X12/H11/H12 boards) ----
+async def supermicro_fan_manual(host, user, pw, percent: int):
+    percent = max(0, min(100, int(percent)))
+    await raw(host, user, pw, [(0x30, 0x45, [0x01, 0x01]),               # fan mode: Full
+                               (0x30, 0x70, [0x66, 0x01, 0x00, percent]),  # zone 0 (CPU) duty
+                               (0x30, 0x70, [0x66, 0x01, 0x01, percent])]) # zone 1 (peripheral) duty
+    return f"Fan mode Full, both zones at {percent}%"
+
+
+async def supermicro_fan_auto(host, user, pw):
+    await raw(host, user, pw, [(0x30, 0x45, [0x01, 0x00])])               # fan mode: Standard
+    return "Fan mode back to Standard (automatic)"
+
+
+async def fan_set(vendor, host, user, pw, percent):
+    if vendor == "supermicro":
+        return await supermicro_fan_manual(host, user, pw, percent)
+    return await fan_manual(host, user, pw, percent)
+
+
+async def fan_release(vendor, host, user, pw):
+    if vendor == "supermicro":
+        return await supermicro_fan_auto(host, user, pw)
+    return await fan_auto(host, user, pw)

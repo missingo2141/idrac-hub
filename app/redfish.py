@@ -1,4 +1,5 @@
-"""Async Redfish client for Dell iDRAC (iDRAC9 best, iDRAC8 2.40+ partially, iDRAC7/8 old firmware: limited)."""
+"""Async Redfish client for any vendor's BMC (Dell iDRAC, HPE iLO, Lenovo XCC, Supermicro, Fujitsu iRMC, Cisco CIMC,
+AMI MegaRAC/OpenBMC boards...). Standard DMTF resources first; Dell OEM extras only on Dell."""
 import asyncio
 import time
 from typing import Any, Optional
@@ -153,13 +154,39 @@ class RedfishClient:
             return
         sys_c = await self.get("/redfish/v1/Systems")
         mgr_c = await self.get("/redfish/v1/Managers")
-        ch_c = await self.get("/redfish/v1/Chassis")
-        self.system_uri = sys_c["Members"][0]["@odata.id"] if sys_c.get("Members") else None
-        self.manager_uri = mgr_c["Members"][0]["@odata.id"] if mgr_c.get("Members") else None
+        ch_c = await self._safe(self.get("/redfish/v1/Chassis")) or {}
+        systems = [m["@odata.id"] for m in sys_c.get("Members", [])]
+        managers = [m["@odata.id"] for m in mgr_c.get("Members", [])]
+        # Dell: System.Embedded.1 / iDRAC.Embedded.1; others usually "1", "Self", "system", "bmc"...
+        self.system_uri = next((x for x in systems if "System.Embedded" in x), systems[0] if systems else None)
+        self.manager_uri = next((x for x in managers if "iDRAC" in x or x.rstrip("/").endswith(("/1", "/bmc", "/BMC"))),
+                                managers[0] if managers else None)
         chs = [m["@odata.id"] for m in ch_c.get("Members", [])]
-        # Prefer System.Embedded.1 chassis (the server itself, not an enclosure/CMC)
-        self.chassis_uri = next((c for c in chs if "System.Embedded" in c), chs[0] if chs else None)
+        linked = []
+        if self.system_uri:
+            sysd = await self._safe(self.get(self.system_uri)) or {}
+            linked = [c["@odata.id"] for c in (sysd.get("Links") or {}).get("Chassis", []) if "@odata.id" in c]
+        # the server's own chassis: the one the system links to, preferring Dell's System.Embedded / not an enclosure
+        self.chassis_uri = (next((c for c in chs if "System.Embedded" in c), None) or (linked[0] if linked else None)
+                            or (chs[0] if chs else None))
         self._ids_at = time.time()
+
+    async def root(self):
+        if not getattr(self, "_root", None):
+            self._root = await self._safe(self.get("/redfish/v1/")) or {}
+        return self._root
+
+    async def detect(self, manager=None, system=None):
+        """-> (vendor, bmc name, bmc firmware); cached."""
+        if getattr(self, "_vendor", None):
+            return self._vendor
+        from . import vendors
+        await self.ids()
+        r = await self.root()
+        manager = manager if manager is not None else (await self._safe(self.get(self.manager_uri)) or {})
+        system = system if system is not None else (await self._safe(self.get(self.system_uri)) or {})
+        self._vendor = vendors.detect_redfish(r, manager, system)
+        return self._vendor
 
     @property
     def mgr_id(self):
@@ -223,16 +250,34 @@ class RedfishClient:
                 "avg": (pc.get("PowerMetrics") or {}).get("AverageConsumedWatts"),
                 "max": (pc.get("PowerMetrics") or {}).get("MaxConsumedWatts"), "psus": psus}
 
+    async def log_services(self):
+        """The event logs this BMC offers, most useful first: SEL (Dell/Supermicro/generic), IML (HPE),
+        PlatformLog (Lenovo), EventLog/Log1 (AMI/OpenBMC)..."""
+        if getattr(self, "_logs", None) is not None:
+            return self._logs
+        await self.ids()
+        found = []
+        for base in (self.manager_uri, self.system_uri):
+            col = await self._safe(self.get(f"{base}/LogServices")) if base else None
+            for m in (col or {}).get("Members", []):
+                uri = m.get("@odata.id", "")
+                lid = uri.rstrip("/").split("/")[-1]
+                found.append((uri, lid))
+        prio = ["sel", "iml", "platformlog", "eventlog", "log1", "log", "systemlog", "iel", "lclog", "auditlog"]
+        found.sort(key=lambda x: prio.index(x[1].lower()) if x[1].lower() in prio else 50)
+        self._logs = [u for u, _ in found]
+        return self._logs
+
     async def sel(self, top=50):
         await self.ids()
-        for path in (f"{self.manager_uri}/LogServices/Sel/Entries",
-                     f"{self.manager_uri}/Logs/Sel"):
+        cands = [u for u in await self.log_services() if not u.lower().rstrip("/").endswith(("lclog", "auditlog"))]
+        for path in [f"{u}/Entries" for u in cands[:3]] + [f"{self.manager_uri}/Logs/Sel"]:
             d = await self._safe(self.get(path))
             if d and "Members" in d:
-                entries = d["Members"]
-                out = [{"id": e.get("Id"), "created": e.get("Created"), "severity": e.get("Severity")
-                        or e.get("EntryType"), "message": e.get("Message"), "code": e.get("MessageId")}
-                       for e in entries]
+                out = [{"id": e.get("Id"), "created": e.get("Created"),
+                        "severity": e.get("Severity") or e.get("MessageSeverity") or e.get("EntryType"),
+                        "message": e.get("Message") or e.get("Name"), "code": e.get("MessageId") or e.get("SensorType")}
+                       for e in d["Members"]]
                 out.sort(key=lambda x: x.get("created") or "", reverse=True)
                 return out[:top]
         return []
@@ -258,8 +303,12 @@ class RedfishClient:
     async def summary(self):
         await self.ids()
         sysd, mgr = await asyncio.gather(self.get(self.system_uri), self._safe(self.get(self.manager_uri)))
+        vendor, bmc_name, bmc_fw = await self.detect(mgr or {}, sysd)
+
+        async def none():
+            return {}
         (temps, fans), power, rollups, sel = await asyncio.gather(
-            self.thermal(), self.power(), self.dell_rollups(), self.sel(30))
+            self.thermal(), self.power(), self.dell_rollups() if vendor == "dell" else none(), self.sel(30))
         st = sysd.get("Status") or {}
         oem_dell = ((sysd.get("Oem") or {}).get("Dell") or {}).get("DellSystem") or {}
         return {
@@ -278,8 +327,11 @@ class RedfishClient:
             "mem_gib": (sysd.get("MemorySummary") or {}).get("TotalSystemMemoryGiB"),
             "chassis_tag": oem_dell.get("ChassisServiceTag"),
             "chassis_name": oem_dell.get("ChassisName"),
-            "idrac_fw": (mgr or {}).get("FirmwareVersion"),
-            "idrac_model": (mgr or {}).get("Model"),
+            # idrac_* only for Dell: the console code keys iDRAC7/8 behaviour off these
+            "idrac_fw": (mgr or {}).get("FirmwareVersion") if vendor == "dell" else None,
+            "idrac_model": (mgr or {}).get("Model") if vendor == "dell" else None,
+            "vendor": vendor, "bmc_name": bmc_name, "bmc_fw": bmc_fw, "bmc_model": (mgr or {}).get("Model"),
+            "protocol": "redfish",
             "reset_types": ((sysd.get("Actions") or {}).get("#ComputerSystem.Reset") or {})
                 .get("ResetType@Redfish.AllowableValues") or
                 ["On", "ForceOff", "GracefulShutdown", "GracefulRestart", "ForceRestart", "PowerCycle", "Nmi"],
@@ -294,19 +346,41 @@ class RedfishClient:
         return await self.post(self.system_uri + "/Actions/ComputerSystem.Reset", {"ResetType": reset_type})
 
     async def reset_idrac(self):
+        """Restart the BMC itself (works for any vendor's Manager.Reset)."""
         await self.ids()
-        return await self.post(self.manager_uri + "/Actions/Manager.Reset", {"ResetType": "GracefulRestart"})
+        mgr = await self._safe(self.get(self.manager_uri)) or {}
+        act = (mgr.get("Actions") or {}).get("#Manager.Reset") or {}
+        target = act.get("target") or self.manager_uri + "/Actions/Manager.Reset"
+        allowed = act.get("ResetType@Redfish.AllowableValues")
+        if allowed is None and "@Redfish.ActionInfo" in act:
+            info = await self._safe(self.get(act["@Redfish.ActionInfo"])) or {}
+            allowed = next((p.get("AllowableValues") for p in info.get("Parameters", []) if p.get("Name") == "ResetType"), None)
+        if allowed == []:
+            return await self.post(target, {})                   # HPE iLO: no ResetType parameter
+        rt = next((x for x in ("GracefulRestart", "ForceRestart") if not allowed or x in allowed), None)
+        try:
+            return await self.post(target, {"ResetType": rt} if rt else {})
+        except RedfishError:
+            return await self.post(target, {})
 
     async def clear_sel(self):
         await self.ids()
-        return await self.post(self.manager_uri + "/LogServices/Sel/Actions/LogService.ClearLog", {})
+        logs = [u for u in await self.log_services() if not u.lower().rstrip("/").endswith(("lclog", "auditlog"))]
+        target = (logs[0] if logs else self.manager_uri + "/LogServices/Sel") + "/Actions/LogService.ClearLog"
+        return await self.post(target, {})
 
     async def identify(self, on: bool):
         await self.ids()
-        try:
-            return await self.patch(self.system_uri, {"LocationIndicatorActive": on})
-        except RedfishError:
-            return await self.patch(self.system_uri, {"IndicatorLED": "Blinking" if on else "Off"})
+        last = None
+        for body in ({"LocationIndicatorActive": on}, {"IndicatorLED": "Blinking" if on else "Off"},
+                     {"IndicatorLED": "Lit" if on else "Off"}):      # HPE uses Lit/Off
+            try:
+                return await self.patch(self.system_uri, body)
+            except RedfishError as e:
+                last = e
+        if self.chassis_uri:
+            return await self.patch(self.chassis_uri, {"IndicatorLED": "Blinking" if on else "Off"})
+        raise last
 
     async def boot_once(self, target: str, uefi: Optional[bool] = None):
         await self.ids()
@@ -319,14 +393,36 @@ class RedfishClient:
     async def set_attributes(self, attrs: dict, which="iDRAC.Embedded.1"):
         return await self.patch(f"/redfish/v1/Managers/{which}/Attributes", {"Attributes": attrs})
 
-    async def insert_media(self, image_url: str, device="CD"):
+    async def _cd_device(self):
+        """The virtual CD/DVD drive: under the manager (most vendors) or the system (newer Redfish)."""
         await self.ids()
-        return await self.post(f"{self.manager_uri}/VirtualMedia/{device}/Actions/VirtualMedia.InsertMedia",
-                               {"Image": image_url, "Inserted": True, "WriteProtected": True})
+        for base in (self.manager_uri, self.system_uri):
+            col = await self._safe(self.get(f"{base}/VirtualMedia")) if base else None
+            members = [m["@odata.id"] for m in (col or {}).get("Members", [])]
+            best = None
+            for uri in members:
+                d = await self._safe(self.get(uri)) or {}
+                types = [str(t).lower() for t in d.get("MediaTypes", [])]
+                if any(t in ("cd", "dvd") for t in types) or uri.rstrip("/").split("/")[-1].lower() in ("cd", "cd1", "2"):
+                    return uri, d
+                best = best or (uri, d)
+            if best:
+                return best
+        raise RedfishError("This BMC has no Redfish virtual media")
+
+    async def insert_media(self, image_url: str, device="CD"):
+        uri, d = await self._cd_device()
+        act = ((d.get("Actions") or {}).get("#VirtualMedia.InsertMedia") or {}).get("target")
+        if act:
+            return await self.post(act, {"Image": image_url, "Inserted": True, "WriteProtected": True})
+        return await self.patch(uri, {"Image": image_url, "Inserted": True})     # iLO 4 style
 
     async def eject_media(self, device="CD"):
-        await self.ids()
-        return await self.post(f"{self.manager_uri}/VirtualMedia/{device}/Actions/VirtualMedia.EjectMedia", {})
+        uri, d = await self._cd_device()
+        act = ((d.get("Actions") or {}).get("#VirtualMedia.EjectMedia") or {}).get("target")
+        if act:
+            return await self.post(act, {})
+        return await self.patch(uri, {"Image": None})
 
     # ---------- screen ----------
     async def screenshot_b64(self) -> str:
