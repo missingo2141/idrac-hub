@@ -1,4 +1,4 @@
-// iDRAC Hub front-end (no build step)
+// BMC Hub front-end (no build step)
 const $ = (s, el = document) => el.querySelector(s);
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const app = $("#app");
@@ -11,14 +11,35 @@ function every(fn, ms) {
 }
 function go(hash) { if (location.hash === hash) route(); else location.hash = hash; }
 
-async function api(method, path, body) {
+let ME = null;   // signed-in account: {username, role, ...}
+const can = role => ME && ({viewer: 0, operator: 1, admin: 2}[ME.role] >= {viewer: 0, operator: 1, admin: 2}[role]);
+
+async function api(method, path, body, _retried) {
   const r = await fetch(path, {method, headers: body ? {"Content-Type": "application/json"} : {},
     body: body ? JSON.stringify(body) : undefined, credentials: "same-origin"});
-  if (r.status === 401 && !path.startsWith("/api/auth")) { location.hash = "#/login"; throw new Error("Not logged in"); }
+  if (r.status === 401 && !path.startsWith("/api/auth")) { ME = null; location.hash = "#/login"; throw new Error("Signed out - please sign in again"); }
   const ct = r.headers.get("content-type") || "";
   const data = ct.includes("json") ? await r.json() : await r.text();
-  if (!r.ok) throw new Error(data?.detail ? (typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail)) : r.statusText);
+  if (r.status === 403 && r.headers.get("X-Hub-Auth") === "sudo" && !_retried) {
+    if (await sudoPrompt()) return api(method, path, body, true);
+    throw new Error("Cancelled");
+  }
+  if (!r.ok) { const e = new Error(data?.detail ? (typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail)) : r.statusText);
+    e.code = r.headers.get("X-Hub-Auth"); e.status = r.status; throw e; }
   return data;
+}
+// Sensitive actions: confirm password + a fresh 2FA code (valid 10 minutes)
+function sudoPrompt() {
+  return new Promise(res => {
+    const m = modal(`<h2>Confirm it's you</h2><p class="muted">This change needs your password and a code from your authenticator app.</p>
+      <form id="sf"><label>Password</label><input type="password" id="spw" autocomplete="current-password" autofocus>
+      <label>6-digit code</label><input id="scode" inputmode="numeric" autocomplete="one-time-code" maxlength="6" style="letter-spacing:4px;font-size:18px">
+      <div class="row" style="justify-content:flex-end;margin-top:12px"><button type="button" data-x>Cancel</button><button class="primary">Confirm</button></div></form>`);
+    $("[data-x]", m).onclick = () => { m.remove(); res(false); };
+    $("#sf", m).onsubmit = async e => { e.preventDefault();
+      try { await api("POST", "/api/auth/sudo", {password: $("#spw", m).value, code: $("#scode", m).value}, true); m.remove(); res(true); }
+      catch (er) { toast(er.message, 1); $("#scode", m).value = ""; } };
+  });
 }
 function toast(msg, err) {
   const t = document.createElement("div"); t.className = "toast" + (err ? " err" : ""); t.textContent = msg;
@@ -74,7 +95,11 @@ async function route() {
   if (myGen !== gen) return;  // a newer navigation already took over
   if (st.setup_needed) return renderSetup();
   if (!st.logged_in) return renderLogin();
+  ME = st.user;
   $("#hdr").hidden = false;
+  $("#who").textContent = `${ME.username} · ${ME.role}`;
+  $("#addbtn").hidden = !can("admin");
+  document.querySelector('[data-nav="audit"]').hidden = !can("admin");
   const parts = h.slice(2).split("/");
   document.querySelectorAll("[data-nav]").forEach(a => a.classList.toggle("active",
     a.dataset.nav === (parts[0] || "dash") || (parts[0] === "" && a.dataset.nav === "dash")));
@@ -85,30 +110,81 @@ async function route() {
   return renderDash();
 }
 
-// ------------------------------------------------------------------ auth
-function renderSetup() {
+// ------------------------------------------------------------------ sign-in
+function authShell(inner) {
   $("#hdr").hidden = true;
-  app.innerHTML = `<div class="center"><div class="panel" style="width:360px">
-    <h1>Welcome to iDRAC Hub</h1><p class="muted">Set an admin password. It protects the saved iDRAC logins.</p>
-    <label>Admin password</label><input type="password" id="p1" autocomplete="new-password">
-    <label>Repeat</label><input type="password" id="p2" autocomplete="new-password">
-    <div style="margin-top:14px"><button class="primary" id="go">Create</button></div></div></div>`;
-  $("#go").onclick = async () => {
+  app.innerHTML = `<div class="center"><div class="panel" style="width:400px">${inner}</div></div>`;
+}
+const pwHint = `<p class="muted" style="font-size:12px">At least 12 characters. A few unrelated words is easy to remember and hard to guess.</p>`;
+function renderSetup() {
+  authShell(`<h1>Welcome to BMC Hub</h1>
+    <p class="muted">Create the first administrator. This account protects the saved logins for every server, so sign-in always
+    needs a password <b>and</b> an authenticator app (Google/Microsoft Authenticator, 1Password, Bitwarden…).</p>
+    <form id="f"><label>Username</label><input id="u" value="admin" autocomplete="username">
+    <label>Password</label><input type="password" id="p1" autocomplete="new-password">
+    <label>Repeat password</label><input type="password" id="p2" autocomplete="new-password">${pwHint}
+    <div style="margin-top:14px"><button class="primary">Create and set up 2FA</button></div></form>`);
+  $("#f").onsubmit = async e => { e.preventDefault();
     if ($("#p1").value !== $("#p2").value) return toast("Passwords don't match", 1);
-    try { await api("POST", "/api/auth/setup", {password: $("#p1").value}); go("#/"); } catch (e) { toast(e.message, 1); }
-  };
+    try { authStep(await api("POST", "/api/auth/setup", {username: $("#u").value, password: $("#p1").value})); } catch (er) { toast(er.message, 1); } };
 }
 function renderLogin() {
-  $("#hdr").hidden = true;
-  app.innerHTML = `<div class="center"><form class="panel" style="width:340px" id="f">
-    <h1>iDRAC Hub</h1><label>Admin password</label><input type="password" id="pw" autofocus autocomplete="current-password">
-    <div style="margin-top:14px"><button class="primary">Log in</button></div></form></div>`;
-  $("#f").onsubmit = async e => {
-    e.preventDefault();
-    try { await api("POST", "/api/auth/login", {password: $("#pw").value}); go("#/"); } catch (er) { toast(er.message, 1); }
-  };
+  authShell(`<h1>BMC Hub</h1><form id="f">
+    <label>Username</label><input id="u" autocomplete="username" autofocus>
+    <label>Password</label><input type="password" id="pw" autocomplete="current-password">
+    <div style="margin-top:14px"><button class="primary">Continue</button></div></form>`);
+  const last = localStorage.getItem("hub_user"); if (last) { $("#u").value = last; $("#pw").focus(); }
+  $("#f").onsubmit = async e => { e.preventDefault();
+    try { localStorage.setItem("hub_user", $("#u").value); authStep(await api("POST", "/api/auth/login", {username: $("#u").value, password: $("#pw").value})); }
+    catch (er) { toast(er.message, 1); $("#pw").value = ""; } };
 }
-async function logout() { await api("POST", "/api/auth/logout"); location.hash = "#/login"; }
+// The server answers each step with what comes next: change password, set up 2FA, or enter a code
+function authStep(r) {
+  if (r.next === "change") {
+    authShell(`<h1>Choose a new password</h1><p class="muted">${r.reason === "weak" ? "Your password no longer meets the rules." : "Your administrator gave you a temporary password."}</p>
+      <form id="f"><label>New password</label><input type="password" id="p1" autocomplete="new-password" autofocus>
+      <label>Repeat</label><input type="password" id="p2" autocomplete="new-password">${pwHint}
+      <div style="margin-top:14px"><button class="primary">Continue</button></div></form>`);
+    $("#f").onsubmit = async e => { e.preventDefault();
+      if ($("#p1").value !== $("#p2").value) return toast("Passwords don't match", 1);
+      try { authStep(await api("POST", "/api/auth/change", {ticket: r.ticket, new_password: $("#p1").value})); } catch (er) { toast(er.message, 1); if (er.code === "expired") renderLogin(); } };
+  } else if (r.next === "enrol") {
+    authShell(`<h1>Set up two-factor sign-in</h1>
+      <p class="muted">Scan this with your authenticator app, then enter the 6-digit code it shows.</p>
+      <div style="background:#fff;border-radius:8px;padding:8px;width:fit-content;margin:8px auto">${r.qr || ""}</div>
+      <details><summary class="muted">Can't scan? Enter this key instead</summary><code style="word-break:break-all;user-select:all">${esc(r.secret.replace(/(.{4})/g, "$1 ").trim())}</code></details>
+      <form id="f"><label>Code from the app</label><input id="c" inputmode="numeric" autocomplete="one-time-code" maxlength="6" autofocus style="letter-spacing:4px;font-size:20px">
+      <div style="margin-top:14px"><button class="primary">Turn on 2FA</button></div></form>`);
+    $("#f").onsubmit = async e => { e.preventDefault();
+      try { const x = await api("POST", "/api/auth/enrol", {ticket: r.ticket, code: $("#c").value}); showRecovery(x.recovery_codes, () => go("#/")); }
+      catch (er) { toast(er.message, 1); $("#c").value = ""; if (er.code === "expired") renderLogin(); } };
+  } else if (r.next === "totp") {
+    authShell(`<h1>Two-factor sign-in</h1><form id="f">
+      <label>6-digit code from your authenticator app</label><input id="c" inputmode="numeric" autocomplete="one-time-code" autofocus style="letter-spacing:4px;font-size:20px">
+      <p class="muted" style="font-size:12px">Lost your phone? Enter one of your recovery codes (like ABCDE-12345) instead.</p>
+      <div style="margin-top:14px"><button class="primary">Sign in</button></div></form>`);
+    $("#f").onsubmit = async e => { e.preventDefault();
+      try { const x = await api("POST", "/api/auth/totp", {ticket: r.ticket, code: $("#c").value});
+        if (x.recovery_left <= 2) toast(`Only ${x.recovery_left} recovery codes left - make new ones in Settings > My account.`, 1);
+        go("#/"); }
+      catch (er) { toast(er.message, 1); $("#c").value = ""; if (["expired", "locked"].includes(er.code)) renderLogin(); } };
+  }
+}
+function showRecovery(codes, then) {
+  authShell(`<h1>Save your recovery codes</h1>
+    <p class="muted">If you lose your phone, each of these gets you in <b>once</b>. Store them somewhere safe (a password manager, or printed).
+    They won't be shown again.</p><pre class="out" style="font-size:16px;line-height:1.7;text-align:center;user-select:all">${codes.map(esc).join("\n")}</pre>
+    <div class="row"><button id="cp">Copy</button><button id="dl">Download</button></div>
+    <label style="margin-top:12px"><input type="checkbox" id="ok"> I've saved them</label>
+    <div style="margin-top:12px"><button class="primary" id="go" disabled>Continue</button></div>`);
+  const text = "BMC Hub recovery codes (each works once)\n\n" + codes.join("\n") + "\n";
+  $("#cp").onclick = () => navigator.clipboard.writeText(text).then(() => toast("Copied"));
+  $("#dl").onclick = () => { const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([text], {type: "text/plain"}));
+    a.download = "bmc-hub-recovery-codes.txt"; a.click(); };
+  $("#ok").onchange = e => { $("#go").disabled = !e.target.checked; };
+  $("#go").onclick = then;
+}
+async function logout() { try { await api("POST", "/api/auth/logout"); } catch {} ME = null; location.hash = "#/login"; }
 
 // ------------------------------------------------------------------ add / edit server
 function serverForm(s = {}, prefill = {}) {
@@ -157,7 +233,8 @@ async function renderDash() {
     if (!S.length) {
       app.innerHTML = `<div class="center"><div class="panel" style="max-width:460px;text-align:center"><h1>No iDRACs yet</h1>
         <p class="muted">Add one by IP, or scan your network to find them.</p>
-        <div class="row" style="justify-content:center"><button class="primary" onclick="openAddServer()">+ Add iDRAC</button><a href="#/discover"><button>Scan network</button></a></div></div></div>`;
+        <div class="row" style="justify-content:center"><button class="primary" id="addfirst" ${can("admin") ? "" : "hidden"}>+ Add server</button><a href="#/discover"><button>Scan network</button></a></div></div></div>`;
+      const af = $("#addfirst"); if (af) af.onclick = () => openAddServer();
       return;
     }
     const online = S.filter(s => s.ok).length, on = S.filter(s => s.power_state === "On").length;
@@ -826,19 +903,142 @@ async function renderAudit() {
   const mine = gen;
   const rows = await api("GET", "/api/audit");
   if (mine !== gen) return;
-  app.innerHTML = `<h1>Activity</h1><div class="panel"><table><tr><th>Time</th><th>Server</th><th>Action</th><th>Detail</th><th></th></tr>
-    ${rows.map(r => `<tr><td class="muted" style="white-space:nowrap">${new Date(r.ts * 1000).toLocaleString()}</td><td>${esc(r.name || "#" + r.server_id)}</td>
+  app.innerHTML = `<h1>Activity</h1><div class="panel"><div class="row"><span class="grow muted">Newest first. Sign-ins, failures, every change and command, with who and from where.</span>
+    <a href="/api/audit/export" download><button>Export CSV</button></a></div>
+    <table><tr><th>Time</th><th>User</th><th>Address</th><th>Server</th><th>Action</th><th>Detail</th><th></th></tr>
+    ${rows.map(r => `<tr><td class="muted" style="white-space:nowrap">${new Date(r.ts * 1000).toLocaleString()}</td>
+      <td>${esc(r.user || "")}</td><td class="mono muted">${esc(r.ip || "")}</td><td>${esc(r.server_id ? (r.name || "#" + r.server_id) : "")}</td>
       <td class="mono">${esc(r.action)}</td><td class="muted mono" style="max-width:500px;overflow:hidden;text-overflow:ellipsis">${esc(r.detail)}</td><td>${r.ok ? "✓" : `<span style="color:var(--crit)">✗</span>`}</td></tr>`).join("")}</table></div>`;
 }
 async function renderSettings() {
-  const mine = gen;
+  const tabs = [["account", "My account"], ...(can("admin") ? [["users", "Users"], ["security", "Security"], ["hub", "Hub"]] : [])];
+  const cur = sessionStorage.getItem("settab") || "account";
+  const t = tabs.some(x => x[0] === cur) ? cur : "account";
+  app.innerHTML = `<h1>Settings</h1><div class="tabs">${tabs.map(([k, l]) => `<a href="#" data-st="${k}" class="${k === t ? "active" : ""}">${l}</a>`).join("")}</div><div id="sbox"></div>`;
+  document.querySelectorAll("[data-st]").forEach(a => a.onclick = e => { e.preventDefault(); sessionStorage.setItem("settab", a.dataset.st); renderSettings(); });
+  const box = $("#sbox");
+  try { await ({account: renderAccount, users: renderUsers, security: renderSecurity, hub: renderAdminSettings})[t](box); }
+  catch (e) { box.innerHTML = `<div class="callout">${esc(e.message)}</div>`; }
+}
+
+async function renderAccount(box) {
+  const [st, ss] = await Promise.all([api("GET", "/api/auth/state"), api("GET", "/api/auth/sessions")]);
+  const u = st.user;
+  box.innerHTML = `<div class="cols">
+    <div class="panel"><h2>${esc(u.username)} <span class="badge">${esc(u.role)}</span></h2>
+      <p class="muted">Last sign-in ${u.last_login ? new Date(u.last_login * 1000).toLocaleString() : "—"} from ${esc(u.last_ip || "—")}.
+      Password changed ${u.pw_changed ? new Date(u.pw_changed * 1000).toLocaleDateString() : "—"}.</p>
+      <h3>Change password</h3><form id="pwf"><label>Current password</label><input type="password" id="cp" autocomplete="current-password">
+      <label>New password</label><input type="password" id="np" autocomplete="new-password"><label>Repeat</label><input type="password" id="np2" autocomplete="new-password">${pwHint}
+      <button class="primary">Change password</button></form>
+      <p class="muted" style="font-size:12px">Changing it signs out your other devices.</p></div>
+    <div class="panel"><h2>Two-factor sign-in</h2>
+      <p>${u.totp_on ? "✓ On" : "Off"} · <b>${u.recovery_left}</b> recovery code${u.recovery_left === 1 ? "" : "s"} left</p>
+      <div class="row"><button id="newrc">Make new recovery codes</button><button id="mv2fa">Move to a new phone</button></div>
+      <div id="tfa"></div>
+      <h2 style="margin-top:20px">Signed-in devices</h2>
+      <table><tr><th>Address</th><th>Browser</th><th>Last active</th><th></th></tr>${ss.sessions.map(x => `<tr>
+        <td class="mono">${esc(x.ip)}</td><td class="muted" style="font-size:12px;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(x.agent)}">${esc(x.agent)}</td>
+        <td>${ago(x.last_seen)}</td><td>${x.current ? `<span class="badge ok">this one</span>` : `<button data-rev="${esc(x.id)}">Sign out</button>`}</td></tr>`).join("")}</table></div></div>`;
+  $("#pwf").onsubmit = async e => { e.preventDefault();
+    if ($("#np").value !== $("#np2").value) return toast("New passwords don't match", 1);
+    try { await api("POST", "/api/auth/password", {password: $("#cp").value, new_password: $("#np").value}); toast("Password changed"); renderSettings(); } catch (er) { toast(er.message, 1); } };
+  document.querySelectorAll("[data-rev]").forEach(b => b.onclick = async () => { try { await api("DELETE", `/api/auth/sessions/${b.dataset.rev}`); renderSettings(); } catch (e) { toast(e.message, 1); } });
+  $("#newrc").onclick = async () => {
+    if (!await confirmBox("Make 10 new recovery codes? The old ones stop working.", "Make new codes", false)) return;
+    try { const r = await api("POST", "/api/auth/recovery"); codesModal(r.recovery_codes); } catch (e) { toast(e.message, 1); } };
+  $("#mv2fa").onclick = async () => {
+    let r; try { r = await api("POST", "/api/auth/2fa/reset"); } catch (e) { return toast(e.message, 1); }
+    $("#tfa").innerHTML = `<p class="muted">Scan with the new phone, then enter its code. Your old phone keeps working until you confirm.</p>
+      <div style="background:#fff;border-radius:8px;padding:8px;width:fit-content">${r.qr || ""}</div>
+      <code style="word-break:break-all;user-select:all">${esc(r.secret)}</code>
+      <form id="cf"><label>Code from the new phone</label><input id="cc" inputmode="numeric" maxlength="6" style="letter-spacing:4px">
+      <button class="primary">Confirm</button></form>`;
+    $("#cf").onsubmit = async e => { e.preventDefault();
+      try { const x = await api("POST", "/api/auth/2fa/confirm", {ticket: r.ticket, code: $("#cc").value}); codesModal(x.recovery_codes); renderSettings(); }
+      catch (er) { toast(er.message, 1); } };
+  };
+}
+function codesModal(codes) {
+  const text = "BMC Hub recovery codes (each works once)\n\n" + codes.join("\n") + "\n";
+  const m = modal(`<h2>New recovery codes</h2><p class="muted">Save these now - they won't be shown again. The old codes no longer work.</p>
+    <pre class="out" style="font-size:16px;line-height:1.7;text-align:center;user-select:all">${codes.map(esc).join("\n")}</pre>
+    <div class="row" style="justify-content:flex-end"><button data-cp>Copy</button><button class="primary" data-x>Done</button></div>`);
+  $("[data-cp]", m).onclick = () => navigator.clipboard.writeText(text).then(() => toast("Copied"));
+  $("[data-x]", m).onclick = () => m.remove();
+}
+
+async function renderUsers(box) {
+  const r = await api("GET", "/api/users");
+  const roleInfo = {viewer: "sees everything, changes nothing", operator: "+ power, console, fans, scans", admin: "+ users, servers, settings, raw commands"};
+  box.innerHTML = `<div class="panel"><div class="row"><h2 class="grow" style="margin:0">Users</h2><button class="primary" id="adduser">+ Add user</button></div>
+    <p class="muted" style="font-size:13px">${Object.entries(roleInfo).map(([k, v]) => `<b>${k}</b>: ${v}`).join(" · ")}. Everyone signs in with a password and 2FA.</p>
+    <table><tr><th>User</th><th>Role</th><th>2FA</th><th>Last sign-in</th><th>Status</th><th></th></tr>
+    ${r.users.map(u => `<tr><td><b>${esc(u.username)}</b>${u.id === ME.id ? ` <span class="muted">(you)</span>` : ""}</td>
+      <td><select data-role="${u.id}" ${u.id === ME.id ? "disabled" : ""}>${r.roles.map(x => `<option ${x === u.role ? "selected" : ""}>${x}</option>`).join("")}</select></td>
+      <td>${u.totp_on ? "✓" : `<span class="muted">at next sign-in</span>`}</td>
+      <td>${u.last_login ? ago(u.last_login) + ` <span class="muted mono">${esc(u.last_ip || "")}</span>` : `<span class="muted">never</span>`}</td>
+      <td>${u.disabled ? `<span class="badge crit">disabled</span>` : u.locked_s ? `<span class="badge warn">locked ${Math.ceil(u.locked_s / 60)} min</span>` : u.must_change ? `<span class="badge">temp password</span>` : `<span class="badge ok">active</span>`}</td>
+      <td class="row" style="gap:4px">${u.id === ME.id ? "" : `${u.locked_s ? `<button data-unlock="${u.id}">Unlock</button>` : ""}
+        <button data-reset="${u.id}">Reset</button><button data-dis="${u.id}" data-v="${u.disabled ? 0 : 1}">${u.disabled ? "Enable" : "Disable"}</button>
+        <button class="danger" data-del="${u.id}">Delete</button>`}</td></tr>`).join("")}</table></div>`;
+  const showTemp = (who, pw) => modal(`<h2>Temporary password for ${esc(who)}</h2><p>Give this to them privately. At first sign-in they choose their own password and set up 2FA.</p>
+    <pre class="out" style="font-size:18px;text-align:center;user-select:all">${esc(pw)}</pre><div class="row" style="justify-content:flex-end"><button class="primary" data-x>Done</button></div>`)
+    .querySelector("[data-x]").addEventListener("click", e => { e.target.closest(".modal-bg").remove(); });
+  $("#adduser").onclick = () => {
+    const m = modal(`<h2>Add user</h2><form id="uf"><label>Username</label><input id="un" autocomplete="off">
+      <label>Role</label><select id="ur">${r.roles.map(x => `<option ${x === "viewer" ? "selected" : ""}>${x}</option>`).join("")}</select>
+      <p class="muted" style="font-size:12px">The Hub makes a temporary password; they replace it and set up 2FA at first sign-in.</p>
+      <div class="row" style="justify-content:flex-end"><button type="button" data-x>Cancel</button><button class="primary">Add</button></div></form>`);
+    $("[data-x]", m).onclick = () => m.remove();
+    $("#uf", m).onsubmit = async e => { e.preventDefault();
+      try { const x = await api("POST", "/api/users", {username: $("#un", m).value, role: $("#ur", m).value}); m.remove(); renderSettings(); showTemp($("#un", m).value, x.temp_password); }
+      catch (er) { toast(er.message, 1); } };
+  };
+  document.querySelectorAll("[data-role]").forEach(sel => sel.onchange = async () => {
+    try { await api("PUT", `/api/users/${sel.dataset.role}`, {role: sel.value}); toast("Role changed - they'll need to sign in again"); } catch (e) { toast(e.message, 1); } renderSettings(); });
+  document.querySelectorAll("[data-dis]").forEach(b => b.onclick = async () => {
+    try { await api("PUT", `/api/users/${b.dataset.dis}`, {disabled: b.dataset.v === "1"}); } catch (e) { toast(e.message, 1); } renderSettings(); });
+  document.querySelectorAll("[data-unlock]").forEach(b => b.onclick = async () => {
+    try { await api("POST", `/api/users/${b.dataset.unlock}/unlock`); } catch (e) { toast(e.message, 1); } renderSettings(); });
+  document.querySelectorAll("[data-reset]").forEach(b => b.onclick = async () => {
+    const who = r.users.find(u => u.id === +b.dataset.reset).username;
+    if (!await confirmBox(`Reset ${esc(who)}? They get a new temporary password, must set up 2FA again, and are signed out everywhere.`, "Reset")) return;
+    try { const x = await api("POST", `/api/users/${b.dataset.reset}/reset`); renderSettings(); showTemp(who, x.temp_password); } catch (e) { toast(e.message, 1); } });
+  document.querySelectorAll("[data-del]").forEach(b => b.onclick = async () => {
+    const who = r.users.find(u => u.id === +b.dataset.del).username;
+    if (!await confirmBox(`Delete the account ${esc(who)}?`, "Delete")) return;
+    try { await api("DELETE", `/api/users/${b.dataset.del}`); renderSettings(); } catch (e) { toast(e.message, 1); } });
+}
+
+async function renderSecurity(box) {
+  const s = await api("GET", "/api/security");
+  box.innerHTML = `<div class="cols"><div class="panel"><h2>Sessions</h2>
+      <label>Sign out after this many idle minutes</label><input type="number" id="idle" min="5" max="480" value="${s.idle_min}">
+      <label>Always sign out after (hours)</label><input type="number" id="abs" min="1" max="72" value="${s.absolute_h}">
+      <p class="muted" style="font-size:12px">Sign-in also ends when the browser closes. Sensitive changes ask for your password and a 2FA code again after 10 minutes.</p></div>
+    <div class="panel"><h2>Allowed addresses</h2>
+      <p class="muted" style="font-size:13px">Only these addresses or ranges may reach the Hub at all (one per line, e.g. <span class="mono">192.168.0.0/24</span>). Empty = any. Your address is <span class="mono">${esc(s.your_ip)}</span>.</p>
+      <textarea id="allow" rows="6" class="mono">${esc(s.allow.join("\n"))}</textarea>
+      <p class="muted" style="font-size:12px">Locked out? On the Hub's computer run <span class="mono">serve.py --clear-allowlist</span>.</p></div>
+    <div class="panel" style="grid-column:1/-1"><h2>Built in</h2><ul class="muted" style="font-size:13px;line-height:1.7">
+      <li>Passwords hashed with Argon2id; 12+ characters; common passwords refused.</li>
+      <li>2FA required for every account; recovery codes stored hashed; codes can't be reused.</li>
+      <li>5 wrong attempts lock an account (15 min, doubling each time); 15 from one address block that address.</li>
+      <li>Saved server passwords and 2FA secrets encrypted at rest. Key protection: <b>${esc(s.key_protection)}</b>.</li>
+      <li>Session cookies are HttpOnly, SameSite=Strict, and only their hash is stored. Requests from other sites are refused.</li>
+      <li>Every sign-in, failure and change is in Activity, with the user and address.</li></ul></div></div>
+    <div class="row" style="margin-top:10px"><button class="primary" id="secsave">Save</button></div>`;
+  $("#secsave").onclick = async () => {
+    try { await api("PUT", "/api/security", {idle_min: +$("#idle").value, absolute_h: +$("#abs").value,
+      allow: $("#allow").value.split(/[\n,]+/).map(x => x.trim()).filter(Boolean)}); toast("Saved"); renderSettings(); } catch (e) { toast(e.message, 1); } };
+}
+
+async function renderAdminSettings(box) {
   const s = await api("GET", "/api/settings");
-  if (mine !== gen) return;
-  app.innerHTML = `<h1>Settings</h1><div class="cols">
+  box.innerHTML = `<div class="cols">
     <div class="panel"><h2>Polling</h2><label>Poll every (seconds)</label><input type="number" id="pi" value="${s.poll_interval}" min="10">
       <div style="margin-top:10px"><button class="primary" id="savep">Save</button></div></div>
-    <div class="panel"><h2>Admin password</h2><label>Current</label><input type="password" id="cp"><label>New</label><input type="password" id="np">
-      <div style="margin-top:10px"><button class="primary" id="savepw">Change</button></div></div>
     <div class="panel" style="grid-column:1/-1"><h2>Dell firmware catalog</h2><div id="catinfo" class="muted">…</div>
       <p class="muted" style="font-size:12px">Downloaded automatically (weekly) for the Firmware tab. If this server can't reach downloads.dell.com, download <span class="mono">https://downloads.dell.com/catalog/Catalog.xml.gz</span> on another PC and upload it here.</p>
       <div class="row"><input type="file" id="catfile" accept=".gz,.xml" style="max-width:340px"><button id="catup">Upload catalog</button></div></div>
@@ -886,10 +1086,14 @@ async function renderSettings() {
     $("#catinfo").textContent = f.catalog.present ? `Catalog downloaded ${new Date(f.catalog.downloaded * 1000).toLocaleString()} (${(f.catalog.size / 1e6).toFixed(1)} MB)${f.catalog.stale ? " — will refresh on next check" : ""}` : "Not downloaded yet — happens on the first firmware check."; };
   loadCat();
   $("#catup").onclick = async () => { const file = $("#catfile").files[0]; if (!file) return toast("Choose Catalog.xml.gz first", 1);
-    const r = await fetch("/api/firmware/catalog", {method: "POST", body: file}); const j = await r.json();
-    r.ok ? (toast("Catalog uploaded"), loadCat()) : toast(j.detail, 1); };
-  $("#savep").onclick = async () => { await api("PUT", "/api/settings", {poll_interval: +$("#pi").value}); toast("Saved"); };
-  $("#savepw").onclick = async () => { try { await api("POST", "/api/auth/password", {password: $("#cp").value, new_password: $("#np").value}); toast("Changed — log in again"); location.hash = "#/login"; } catch (e) { toast(e.message, 1); } };
+    const send = () => fetch("/api/firmware/catalog", {method: "POST", body: file});
+    let r = await send();
+    if (r.status === 403 && r.headers.get("X-Hub-Auth") === "sudo") { if (!await sudoPrompt()) return; r = await send(); }
+    const j = await r.json(); r.ok ? (toast("Catalog uploaded"), loadCat()) : toast(j.detail, 1); };
+  $("#savep").onclick = async () => { try { await api("PUT", "/api/settings", {poll_interval: +$("#pi").value}); toast("Saved"); } catch (e) { toast(e.message, 1); } };
 }
 
 route();
+
+$("#addbtn").onclick = () => openAddServer();
+$("#logoutbtn").onclick = () => logout();

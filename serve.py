@@ -98,6 +98,72 @@ def exclusive_socket(host, port):
     return sock
 
 
+def admin_cli(a):
+    """Recovery tools for whoever can run commands on the Hub's own computer."""
+    import getpass
+    sys.path.insert(0, HERE)
+    from app import auth, crypto, db
+    auth.migrate_legacy()
+    if a.export_key:
+        print("Keep this somewhere safe and offline. With the database it decrypts every saved BMC password.")
+        print(crypto.export_key())
+        return
+    if a.clear_allowlist:
+        db.set_setting("sec:allow", "[]")
+        db.audit(None, "security", "IP allowlist cleared from the command line", user="console")
+        print("IP allowlist removed - every address can reach the sign-in page again.")
+        return
+    users = db.q("SELECT username, role, disabled, totp_on FROM users ORDER BY username")
+    if a.list_users:
+        for u in users:
+            print(f"{u['username']:<24} {u['role']:<9} {'2FA on' if u['totp_on'] else '2FA not set up'}"
+                  f"{'  (disabled)' if u['disabled'] else ''}")
+        return print("(no accounts yet - open the Hub to create the first admin)") if not users else None
+    if a.unlock:
+        db.execute("DELETE FROM auth_fail WHERE k=? OR k LIKE 'ip:%'", ("u:" + a.unlock.strip().lower(),))
+        db.audit(None, "security", f"unlocked {a.unlock} from the command line", user="console")
+        print(f"Cleared lockouts for {a.unlock} and all addresses.")
+        return
+    if not users:
+        print("No accounts yet - open the Hub in a browser to create the first admin.")
+        return
+    name = input(f"Account to reset [{users[0]['username']}]: ").strip() or users[0]["username"]
+    u = auth.user_by_name(name)
+    if not u:
+        print("No such account.")
+        return 1
+    while True:
+        pw = getpass.getpass("New password (12+ characters, hidden): ")
+        prob = auth.password_problem(pw, u["username"])
+        if prob:
+            print(prob)
+            continue
+        if getpass.getpass("Again: ") != pw:
+            print("They didn't match.")
+            continue
+        break
+    db.execute("UPDATE users SET pw_hash=?, must_change=0, totp_on=0, totp_enc='', recovery='[]', disabled=0, "
+               "pw_changed=? WHERE id=?", (auth.hash_pw(pw), __import__("time").time(), u["id"]))
+    auth.end_user_sessions(u["id"])
+    db.execute("DELETE FROM auth_fail WHERE k=?", ("u:" + u["username"].lower(),))
+    db.audit(None, "user_reset", f"{u['username']}: password reset from the command line", user="console")
+    print(f"Done. Sign in as {u['username']} with the new password; you'll be asked to set up 2FA again.")
+
+
+def lock_down_data_folder():
+    """Windows: only SYSTEM and Administrators may read the data folder (database, key, logs)."""
+    if os.name != "nt":
+        return
+    import subprocess
+    data = os.environ.get("IDRAC_HUB_DATA", os.path.join(HERE, "data"))
+    os.makedirs(data, exist_ok=True)
+    try:
+        subprocess.run(["icacls", data, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F",
+                        "*S-1-5-32-544:(OI)(CI)F", "/T", "/C", "/Q"], capture_output=True, timeout=60)
+    except Exception as e:
+        print(f"Couldn't restrict the data folder's permissions: {e}", flush=True)
+
+
 def main():
     import argparse
     ap = argparse.ArgumentParser()
@@ -105,17 +171,14 @@ def main():
     ap.add_argument("--http-only", action="store_true")
     ap.add_argument("--log", help="append output to this file (used by the Windows service)")
     ap.add_argument("--reset-password", action="store_true",
-                    help="forget the Hub password and sign everyone out; servers and their logins are kept")
+                    help="set a new password for an account (asks which); also clears its 2FA and signs it out")
+    ap.add_argument("--list-users", action="store_true", help="list accounts")
+    ap.add_argument("--unlock", metavar="USER", help="clear failed-sign-in lockouts for an account (and all addresses)")
+    ap.add_argument("--clear-allowlist", action="store_true", help="remove the IP allowlist (if it locked you out)")
+    ap.add_argument("--export-key", action="store_true", help="print the encryption key, for backup")
     a = ap.parse_args()
-    if a.reset_password:
-        import sqlite3
-        data = os.environ.get("IDRAC_HUB_DATA", os.path.join(HERE, "data"))
-        con = sqlite3.connect(os.path.join(data, "idrac_hub.db"))
-        con.execute("DELETE FROM settings WHERE key='admin_hash'")
-        con.execute("DELETE FROM sessions")
-        con.commit()
-        print("Hub password cleared. Open the Hub in your browser now and set a new one.")
-        return
+    if a.reset_password or a.list_users or a.unlock or a.clear_allowlist or a.export_key:
+        return admin_cli(a)
     if a.port:
         os.environ["PORT"] = str(a.port)
     if a.http_only:
@@ -131,6 +194,7 @@ def main():
     import uvicorn
     logging.getLogger("paramiko").setLevel(logging.CRITICAL)   # old iDRACs' SSH quirks are handled; don't spam the log
     stop_other_hubs()
+    lock_down_data_folder()
     os.environ["IDRAC_HUB_STARTED"] = str(time.time())
     host = os.environ.get("HOST", "0.0.0.0")
     if os.environ.get("HTTP_ONLY") == "1":

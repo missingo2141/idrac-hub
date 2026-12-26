@@ -1,4 +1,5 @@
 """SQLite storage. Secrets are stored encrypted (see crypto.py)."""
+import contextvars
 import os
 import sqlite3
 import threading
@@ -36,9 +37,25 @@ CREATE TABLE IF NOT EXISTS audit (
 );
 """
 
+# who is making the current request - set by the auth layer, read by audit()
+current_user = contextvars.ContextVar("current_user", default=None)   # username
+current_ip = contextvars.ContextVar("current_ip", default=None)
+
 with _lock:
     _conn.executescript(SCHEMA)
+    _conn.execute("PRAGMA journal_mode=WAL")
+    _conn.execute("PRAGMA secure_delete=ON")       # deleted secrets are overwritten, not left in free pages
+    cols = {r[1] for r in _conn.execute("PRAGMA table_info(audit)")}
+    for c in ("user", "ip"):
+        if c not in cols:
+            _conn.execute(f"ALTER TABLE audit ADD COLUMN {c} TEXT")
     _conn.commit()
+
+
+def executescript(sql):
+    with _lock:
+        _conn.executescript(sql)
+        _conn.commit()
 
 
 def q(sql, args=(), one=False):
@@ -68,7 +85,8 @@ def set_setting(key, value):
             (key, str(value)))
 
 
-def audit(server_id, action, detail="", ok=True):
-    execute("INSERT INTO audit(ts,server_id,action,detail,ok) VALUES(?,?,?,?,?)",
-            (time.time(), server_id, action, str(detail)[:2000], 1 if ok else 0))
-    execute("DELETE FROM audit WHERE id NOT IN (SELECT id FROM audit ORDER BY id DESC LIMIT 2000)")
+def audit(server_id, action, detail="", ok=True, user=None):
+    execute("INSERT INTO audit(ts,server_id,action,detail,ok,user,ip) VALUES(?,?,?,?,?,?,?)",
+            (time.time(), server_id, action, str(detail)[:2000], 1 if ok else 0,
+             user or current_user.get() or "system", current_ip.get()))
+    execute("DELETE FROM audit WHERE id NOT IN (SELECT id FROM audit ORDER BY id DESC LIMIT 20000)")

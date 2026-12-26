@@ -15,14 +15,13 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import consolecheck, db, discovery, firmware, inventory, ipmi, kvmproxy, legacyweb, net, poller, ssh, updates, vnccheck
-from .crypto import decrypt, encrypt, hash_password, verify_password
+from . import auth, crypto
+from .crypto import decrypt, encrypt
 from .redfish import RedfishClient, RedfishError
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATIC = os.path.join(ROOT, "static")
 NOVNC = os.environ.get("NOVNC_DIR", os.path.join(ROOT, "vendor", "novnc"))
-COOKIE = "hub_session"
-SESSION_TTL = 7 * 24 * 3600
 
 
 @asynccontextmanager
@@ -34,6 +33,7 @@ async def lifespan(app):
             return
         lp.default_exception_handler(ctx)
     loop.set_exception_handler(_quiet)
+    auth.migrate_legacy()
     task = asyncio.create_task(poller.loop())
     yield
     task.cancel()
@@ -74,6 +74,44 @@ async def no_stale_files(request: Request, call_next):
     return resp
 
 
+_CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+        "connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; "
+        "frame-ancestors 'none'")
+
+
+@app.middleware("http")
+async def security(request: Request, call_next):
+    ip = _client_ip(request)
+    if not auth.ip_allowed(ip):
+        return JSONResponse({"detail": "This address isn't allowed to use the Hub."}, status_code=403)
+    # who's asking - set here so every handler (and the threads FastAPI runs them in) inherits it for the audit log
+    db.current_ip.set(ip)
+    try:
+        sess, _ = _session(request) if request.url.path.startswith(("/api/", "/kvm/", "/console/")) else (None, None)
+    except Exception:
+        sess = None
+    db.current_user.set(sess["user"]["username"] if sess else None)
+    # Cross-site request forgery: anything that changes state must come from the Hub's own pages
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        src = request.headers.get("origin") or request.headers.get("referer") or ""
+        host = request.headers.get("host", "")
+        if not src or src.split("://", 1)[-1].split("/", 1)[0] != host:
+            return JSONResponse({"detail": "Request blocked: it didn't come from the Hub's own page."}, status_code=403)
+    resp = await call_next(request)
+    p = request.url.path
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("Referrer-Policy", "same-origin")
+    resp.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin-allow-popups")
+    resp.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
+    if not p.startswith("/kvm/"):
+        resp.headers.setdefault("X-Frame-Options", "DENY")
+    if p == "/" or p.startswith("/console/"):
+        resp.headers["Content-Security-Policy"] = _CSP
+    if p.startswith("/api/"):
+        resp.headers.setdefault("Cache-Control", "no-store")
+    return resp
+
+
 def _page(name):
     with open(os.path.join(STATIC, name), encoding="utf-8") as f:
         html = f.read()
@@ -86,16 +124,109 @@ if os.path.isdir(NOVNC):
 
 
 # ---------------------------------------------------------------- auth
-def _valid_token(token):
-    if not token:
-        return False
-    row = db.q("SELECT expires FROM sessions WHERE token=?", (token,), one=True)
-    return bool(row and row["expires"] > time.time())
+# Who may do what. Anything not listed: GET = viewer, other methods = operator.
+_ADMIN = [("*", "/api/users*"), ("*", "/api/security"), ("PUT", "/api/settings"), ("POST", "/api/update/run"),
+          ("POST", "/api/update/auto"), ("POST", "/api/firmware/catalog"), ("POST", "/api/servers"),
+          ("PUT", "/api/servers/{sid}"), ("DELETE", "/api/servers/{sid}"), ("POST", "/api/servers/test"),
+          ("POST", "/api/diagnose"), ("GET", "/api/log"), ("GET", "/api/audit"), ("GET", "/api/audit/export"),
+          ("POST", "/api/servers/{sid}/redfish"), ("GET", "/api/hub"), ("DELETE", "/api/scans/{scan_id}")]
+# These also need a fresh password + 2FA confirmation ("sudo mode", 10 minutes)
+_SUDO = [("POST", "/api/users*"), ("PUT", "/api/users*"), ("DELETE", "/api/users*"), ("PUT", "/api/security"),
+         ("PUT", "/api/settings"), ("POST", "/api/update/run"), ("POST", "/api/servers"), ("PUT", "/api/servers/{sid}"),
+         ("DELETE", "/api/servers/{sid}"), ("POST", "/api/servers/{sid}/redfish"), ("POST", "/api/auth/recovery"),
+         ("POST", "/api/auth/2fa/reset"), ("POST", "/api/firmware/catalog")]
+# GETs that hand out live access to a server (console tickets, VNC passwords) need operator
+_OPERATOR_GET = ("/api/servers/{sid}/kvm-url", "/api/servers/{sid}/console.jnlp", "/api/servers/{sid}/vnc",
+                 "/kvm/", "/api/servers/{sid}/kvm-diagnostics")
+
+
+def _route_path(request):
+    r = request.scope.get("route")
+    return getattr(r, "path", request.url.path)
+
+
+def _match(rules, method, path):
+    """Exact route templates; a trailing * also matches everything below it."""
+    return any((m == "*" or m == method) and
+               (path.startswith(p[:-1]) if p.endswith("*") else path == p) for m, p in rules)
+
+
+def _cookie_name(request):
+    return "__Host-hub" if request.url.scheme == "https" else "hub_session"
+
+
+def _client_ip(conn):
+    return conn.client.host if conn.client else "?"
+
+
+def _session(conn):
+    tok = conn.cookies.get("__Host-hub") or conn.cookies.get("hub_session")
+    return auth.session_for(tok), tok
+
+
+def needed_role(method, path):
+    if _match(_ADMIN, method, path):
+        return "admin"
+    if method in ("GET", "HEAD"):
+        return "operator" if any(path == p or path.startswith(p) and p.endswith("/") or path.startswith(p + ".")
+                                 for p in _OPERATOR_GET) else "viewer"
+    return "operator"
 
 
 def require_auth(request: Request):
-    if not _valid_token(request.cookies.get(COOKIE)):
+    s, _ = _session(request)
+    if not s:
         raise HTTPException(401, "Not logged in")
+    u = s["user"]
+    db.current_user.set(u["username"])
+    db.current_ip.set(_client_ip(request))
+    request.state.session = s
+    path, method = _route_path(request), request.method
+    need = needed_role(method, path)
+    if auth.RANK[u["role"]] < auth.RANK[need]:
+        raise HTTPException(403, f"Your account ({u['role']}) can't do this - it needs {need}.")
+    if _match(_SUDO, method, path) and (s["sudo_until"] or 0) < time.time():
+        raise HTTPException(403, "Confirm your password and 2FA code to continue.", headers={"X-Hub-Auth": "sudo"})
+    return s
+
+
+def require_sudo(request: Request):
+    """For checks made inside a handler (e.g. raw command actions)."""
+    s = getattr(request.state, "session", None)
+    if not s or (s["sudo_until"] or 0) < time.time():
+        raise HTTPException(403, "Confirm your password and 2FA code to continue.", headers={"X-Hub-Auth": "sudo"})
+
+
+def ws_session(ws, need="operator"):
+    """WebSockets skip HTTP middleware: check address, origin, session and role here."""
+    ip = _client_ip(ws)
+    if not auth.ip_allowed(ip):
+        return None
+    origin = ws.headers.get("origin")
+    if origin and origin.split("://", 1)[-1] != ws.headers.get("host"):
+        return None
+    s, _ = _session(ws)
+    if not s or auth.RANK[s["user"]["role"]] < auth.RANK[need]:
+        return None
+    db.current_user.set(s["user"]["username"])
+    db.current_ip.set(ip)
+    return s
+
+
+def _set_cookie(request, resp, tok):
+    resp.set_cookie(_cookie_name(request), tok, httponly=True, samesite="strict", path="/",
+                    secure=request.url.scheme == "https")    # session cookie: gone when the browser closes
+
+
+class LoginIn(BaseModel):
+    username: str = ""
+    password: str = ""
+
+
+class StepIn(BaseModel):
+    ticket: str
+    code: str = ""
+    new_password: str = ""
 
 
 class PasswordIn(BaseModel):
@@ -103,57 +234,292 @@ class PasswordIn(BaseModel):
     new_password: str | None = None
 
 
-def _start_session(request: Request, resp: Response):
-    tok = secrets.token_urlsafe(32)
-    db.execute("INSERT INTO sessions(token,expires) VALUES(?,?)", (tok, time.time() + SESSION_TTL))
-    db.execute("DELETE FROM sessions WHERE expires < ?", (time.time(),))
-    resp.set_cookie(COOKIE, tok, max_age=SESSION_TTL, httponly=True, samesite="strict",
-                    secure=request.url.scheme == "https")
+class SudoIn(BaseModel):
+    password: str
+    code: str
+
+
+def _auth_fail(e: "auth.AuthError"):
+    raise HTTPException(e.status, str(e), headers={"X-Hub-Auth": e.code})
 
 
 @app.get("/api/auth/state")
 def auth_state(request: Request):
-    return {"setup_needed": db.get_setting("admin_hash") is None,
-            "logged_in": _valid_token(request.cookies.get(COOKIE))}
+    s, _ = _session(request)
+    return {"setup_needed": not auth.any_users(), "logged_in": bool(s),
+            "user": auth.public_user(s["user"]) if s else None,
+            "sudo_until": s["sudo_until"] if s else 0, "idle_s": auth.idle_s()}
 
 
 @app.post("/api/auth/setup")
-def auth_setup(body: PasswordIn, request: Request, resp: Response):
-    if db.get_setting("admin_hash"):
+def auth_setup(body: LoginIn, request: Request):
+    """First run only: create the first admin, who then enrols 2FA."""
+    if auth.any_users():
         raise HTTPException(400, "Already set up")
-    if len(body.password) < 8:
-        raise HTTPException(400, "Use at least 8 characters")
-    db.set_setting("admin_hash", hash_password(body.password))
-    _start_session(request, resp)
-    return {"ok": True}
+    try:
+        uid = auth.create_user(body.username or "admin", body.password, "admin")
+        db.audit(None, "user_created", f"first admin {body.username!r} from {_client_ip(request)}", user=body.username)
+        return auth.enrol_start(auth.user_by_id(uid))
+    except auth.AuthError as e:
+        _auth_fail(e)
 
 
 @app.post("/api/auth/login")
-async def auth_login(body: PasswordIn, request: Request, resp: Response):
-    stored = db.get_setting("admin_hash")
-    if not stored or not verify_password(body.password, stored):
-        await asyncio.sleep(1.5)
-        raise HTTPException(401, "Wrong password")
-    _start_session(request, resp)
-    return {"ok": True}
+async def auth_login(body: LoginIn, request: Request):
+    try:
+        return await asyncio.to_thread(auth.login_password, body.username, body.password, _client_ip(request))
+    except auth.AuthError as e:
+        _auth_fail(e)
+
+
+@app.post("/api/auth/change")
+async def auth_change_at_login(body: StepIn, request: Request):
+    try:
+        return await asyncio.to_thread(auth.change_on_login, body.ticket, body.new_password, _client_ip(request))
+    except auth.AuthError as e:
+        _auth_fail(e)
+
+
+@app.post("/api/auth/enrol")
+async def auth_enrol(body: StepIn, request: Request, resp: Response):
+    try:
+        u, codes = await asyncio.to_thread(auth.enrol_finish, body.ticket, body.code, _client_ip(request))
+    except auth.AuthError as e:
+        _auth_fail(e)
+    _set_cookie(request, resp, auth.finish_login(u, _client_ip(request), request.headers.get("user-agent")))
+    return {"ok": True, "recovery_codes": codes}
+
+
+@app.post("/api/auth/totp")
+async def auth_totp(body: StepIn, request: Request, resp: Response):
+    try:
+        u = await asyncio.to_thread(auth.login_totp, body.ticket, body.code, _client_ip(request))
+    except auth.AuthError as e:
+        _auth_fail(e)
+    _set_cookie(request, resp, auth.finish_login(u, _client_ip(request), request.headers.get("user-agent")))
+    return {"ok": True, "recovery_left": len(json.loads(auth.user_by_id(u["id"])["recovery"] or "[]"))}
 
 
 @app.post("/api/auth/logout")
 def auth_logout(request: Request, resp: Response):
-    db.execute("DELETE FROM sessions WHERE token=?", (request.cookies.get(COOKIE, ""),))
-    resp.delete_cookie(COOKIE)
+    s, tok = _session(request)
+    if s:
+        auth.end_session(tok)
+        db.audit(None, "logout", s["user"]["username"], user=s["user"]["username"])
+    resp.delete_cookie(_cookie_name(request), path="/")
     return {"ok": True}
 
 
-@app.post("/api/auth/password", dependencies=[Depends(require_auth)])
-def auth_change(body: PasswordIn):
-    if not verify_password(body.password, db.get_setting("admin_hash", "")):
+@app.post("/api/auth/sudo")
+async def auth_sudo(body: SudoIn, request: Request, s=Depends(require_auth)):
+    try:
+        await asyncio.to_thread(auth.sudo, s, body.password, body.code, _client_ip(request))
+    except auth.AuthError as e:
+        _auth_fail(e)
+    return {"ok": True, "sudo_until": time.time() + auth.SUDO_S}
+
+
+@app.post("/api/auth/password")
+async def auth_change(body: PasswordIn, request: Request, s=Depends(require_auth)):
+    u = s["user"]
+    ok, _ = await asyncio.to_thread(auth.verify_pw, body.password, u["pw_hash"])
+    if not ok:
+        auth.fail(u["username"], _client_ip(request), "wrong current password (change password)")
         raise HTTPException(401, "Current password is wrong")
-    if not body.new_password or len(body.new_password) < 8:
-        raise HTTPException(400, "Use at least 8 characters")
-    db.set_setting("admin_hash", hash_password(body.new_password))
-    db.execute("DELETE FROM sessions")
+    p = auth.password_problem(body.new_password or "", u["username"])
+    if p:
+        raise HTTPException(400, p)
+    db.execute("UPDATE users SET pw_hash=?, pw_changed=?, must_change=0 WHERE id=?",
+               (auth.hash_pw(body.new_password), time.time(), u["id"]))
+    _, tok = _session(request)
+    auth.end_user_sessions(u["id"], keep_token=tok)
+    db.audit(None, "password_changed", u["username"])
     return {"ok": True}
+
+
+@app.get("/api/auth/sessions")
+def auth_sessions(request: Request, s=Depends(require_auth)):
+    _, tok = _session(request)
+    return {"sessions": auth.list_sessions(s["user"]["id"], tok)}
+
+
+@app.delete("/api/auth/sessions/{short}")
+def auth_session_revoke(short: str, s=Depends(require_auth)):
+    if not auth.revoke_session(s["user"]["id"], short):
+        raise HTTPException(404, "No such session")
+    db.audit(None, "session_revoked", s["user"]["username"])
+    return {"ok": True}
+
+
+@app.post("/api/auth/recovery")
+def auth_new_recovery(s=Depends(require_auth)):
+    codes, hashes = auth.new_recovery_codes()
+    db.execute("UPDATE users SET recovery=? WHERE id=?", (json.dumps(hashes), s["user"]["id"]))
+    db.audit(None, "recovery_codes_regenerated", s["user"]["username"])
+    return {"recovery_codes": codes}
+
+
+@app.post("/api/auth/2fa/reset")
+def auth_2fa_reset(s=Depends(require_auth)):
+    """Move 2FA to a new phone: returns a fresh secret; the old one keeps working until the new one is confirmed."""
+    return auth.enrol_start(s["user"])
+
+
+@app.post("/api/auth/2fa/confirm")
+async def auth_2fa_confirm(body: StepIn, request: Request, s=Depends(require_auth)):
+    try:
+        u, codes = await asyncio.to_thread(auth.enrol_finish, body.ticket, body.code, _client_ip(request))
+    except auth.AuthError as e:
+        _auth_fail(e)
+    if u["id"] != s["user"]["id"]:
+        raise HTTPException(403, "Not your enrolment")
+    _, tok = _session(request)
+    auth.end_user_sessions(u["id"], keep_token=tok)
+    return {"ok": True, "recovery_codes": codes}
+
+
+# ---- user management (admin)
+class UserIn(BaseModel):
+    username: str = ""
+    role: str = "viewer"
+    password: str | None = None
+    disabled: bool | None = None
+
+
+def _temp_password():
+    words = ["amber", "basin", "cedar", "delta", "ember", "fjord", "grove", "harbor", "indigo", "juniper", "kestrel",
+             "lumen", "maple", "nimbus", "orbit", "pebble", "quartz", "raven", "summit", "tundra", "umber", "vessel",
+             "willow", "xenon", "yarrow", "zephyr"]
+    return "-".join(secrets.choice(words) for _ in range(3)) + "-" + str(secrets.randbelow(90) + 10)
+
+
+@app.get("/api/users", dependencies=[Depends(require_auth)])
+def users_list():
+    out = []
+    for u in db.q("SELECT * FROM users ORDER BY username"):
+        pu = auth.public_user(u)
+        pu["locked_s"] = auth.locked_for("u:" + u["username"].lower())
+        out.append(pu)
+    return {"users": out, "roles": list(auth.ROLES)}
+
+
+@app.post("/api/users", dependencies=[Depends(require_auth)])
+def users_add(body: UserIn):
+    temp = body.password or _temp_password()
+    try:
+        uid = auth.create_user(body.username, temp, body.role, must_change=True, check=bool(body.password))
+    except auth.AuthError as e:
+        _auth_fail(e)
+    db.audit(None, "user_created", f"{body.username} ({body.role})")
+    return {"ok": True, "id": uid, "temp_password": None if body.password else temp}
+
+
+@app.put("/api/users/{uid}", dependencies=[Depends(require_auth)])
+def users_edit(uid: int, body: UserIn, request: Request):
+    u = auth.user_by_id(uid) or (_ for _ in ()).throw(HTTPException(404, "No such user"))
+    me = request.state.session["user"]
+    if body.role and body.role != u["role"]:
+        if body.role not in auth.ROLES:
+            raise HTTPException(400, "Unknown role")
+        if u["role"] == "admin" and not auth.admins_left(excluding=uid):
+            raise HTTPException(400, "There must always be at least one admin.")
+        db.execute("UPDATE users SET role=? WHERE id=?", (body.role, uid))
+        auth.end_user_sessions(uid, keep_token=None if uid != me["id"] else _session(request)[1])
+        db.audit(None, "user_role", f"{u['username']}: {u['role']} -> {body.role}")
+    if body.disabled is not None and bool(body.disabled) != bool(u["disabled"]):
+        if body.disabled and uid == me["id"]:
+            raise HTTPException(400, "You can't disable your own account.")
+        if body.disabled and u["role"] == "admin" and not auth.admins_left(excluding=uid):
+            raise HTTPException(400, "There must always be at least one admin.")
+        db.execute("UPDATE users SET disabled=? WHERE id=?", (1 if body.disabled else 0, uid))
+        if body.disabled:
+            auth.end_user_sessions(uid)
+        db.audit(None, "user_disabled" if body.disabled else "user_enabled", u["username"])
+    return {"ok": True}
+
+
+@app.post("/api/users/{uid}/reset", dependencies=[Depends(require_auth)])
+def users_reset(uid: int, request: Request):
+    """New temporary password + 2FA re-enrolment at next sign-in; signs the user out everywhere."""
+    u = auth.user_by_id(uid) or (_ for _ in ()).throw(HTTPException(404, "No such user"))
+    if uid == request.state.session["user"]["id"]:
+        raise HTTPException(400, "Use 'My account' to change your own password or 2FA.")
+    temp = _temp_password()
+    db.execute("UPDATE users SET pw_hash=?, must_change=1, totp_on=0, totp_enc='', recovery='[]', pw_changed=? WHERE id=?",
+               (auth.hash_pw(temp), time.time(), uid))
+    auth.end_user_sessions(uid)
+    auth.clear_fail("u:" + u["username"].lower())
+    db.audit(None, "user_reset", f"{u['username']}: new temporary password, 2FA re-enrolment")
+    return {"ok": True, "temp_password": temp}
+
+
+@app.post("/api/users/{uid}/unlock", dependencies=[Depends(require_auth)])
+def users_unlock(uid: int):
+    u = auth.user_by_id(uid) or (_ for _ in ()).throw(HTTPException(404, "No such user"))
+    auth.clear_fail("u:" + u["username"].lower())
+    db.audit(None, "user_unlocked", u["username"])
+    return {"ok": True}
+
+
+@app.delete("/api/users/{uid}", dependencies=[Depends(require_auth)])
+def users_delete(uid: int, request: Request):
+    u = auth.user_by_id(uid) or (_ for _ in ()).throw(HTTPException(404, "No such user"))
+    if uid == request.state.session["user"]["id"]:
+        raise HTTPException(400, "You can't delete your own account.")
+    if u["role"] == "admin" and not auth.admins_left(excluding=uid):
+        raise HTTPException(400, "There must always be at least one admin.")
+    auth.end_user_sessions(uid)
+    db.execute("DELETE FROM users WHERE id=?", (uid,))
+    db.audit(None, "user_deleted", u["username"])
+    return {"ok": True}
+
+
+# ---- security settings (admin)
+class SecurityIn(BaseModel):
+    idle_min: int | None = None
+    absolute_h: int | None = None
+    allow: list[str] | None = None
+
+
+@app.get("/api/security", dependencies=[Depends(require_auth)])
+def security_get(request: Request):
+    return {"idle_min": auth.idle_s() // 60, "absolute_h": auth.absolute_s() // 3600,
+            "allow": json.loads(db.get_setting("sec:allow") or "[]"), "your_ip": _client_ip(request),
+            "key_protection": "DPAPI (machine-bound)" if os.path.exists(crypto.DPAPI_PATH) else
+            ("environment variable" if os.environ.get("IDRAC_HUB_KEY") else "key file (owner-only permissions)")}
+
+
+@app.put("/api/security", dependencies=[Depends(require_auth)])
+def security_put(body: SecurityIn, request: Request):
+    import ipaddress
+    if body.idle_min is not None:
+        if not 5 <= body.idle_min <= 480:
+            raise HTTPException(400, "Idle timeout: 5-480 minutes")
+        db.set_setting("sec:idle_s", body.idle_min * 60)
+    if body.absolute_h is not None:
+        if not 1 <= body.absolute_h <= 72:
+            raise HTTPException(400, "Maximum session length: 1-72 hours")
+        db.set_setting("sec:absolute_s", body.absolute_h * 3600)
+    if body.allow is not None:
+        nets = []
+        for n in body.allow:
+            n = n.strip()
+            if not n:
+                continue
+            try:
+                nets.append(str(ipaddress.ip_network(n, strict=False)))
+            except ValueError:
+                raise HTTPException(400, f"Not a valid address or range: {n}")
+        me = _client_ip(request)
+        try:
+            mine = ipaddress.ip_address(me)
+            if nets and not mine.is_loopback and not any(mine in ipaddress.ip_network(n) for n in nets):
+                raise HTTPException(400, f"That list doesn't include your own address ({me}) - you'd lock yourself out.")
+        except ValueError:
+            pass
+        db.set_setting("sec:allow", json.dumps(nets))
+    db.audit(None, "security_settings", body.model_dump_json(exclude_none=True))
+    return security_get(request)
 
 
 # ---------------------------------------------------------------- servers
@@ -394,8 +760,19 @@ class ActionIn(BaseModel):
     params: dict = {}
 
 
+RAW_ACTIONS = ("racadm", "ipmi", "ssh")   # free-form commands: admins only, with a fresh password + 2FA check
+
+
+def _check_raw(request, action):
+    if action in RAW_ACTIONS:
+        if request.state.session["user"]["role"] != "admin":
+            raise HTTPException(403, "Raw commands need an admin account.")
+        require_sudo(request)
+
+
 @app.post("/api/servers/{sid}/action", dependencies=[Depends(require_auth)])
-async def server_action(sid: int, body: ActionIn):
+async def server_action(sid: int, body: ActionIn, request: Request):
+    _check_raw(request, body.action)
     row = get_row(sid)
     try:
         msg = await do_action(row, body.action, body.params)
@@ -416,7 +793,9 @@ class BulkIn(BaseModel):
 
 
 @app.post("/api/bulk", dependencies=[Depends(require_auth)])
-async def bulk(body: BulkIn):
+async def bulk(body: BulkIn, request: Request):
+    _check_raw(request, body.action)
+
     async def one(sid):
         row = poller.server_row(sid) or {"name": f"#{sid}"}
         try:
@@ -975,7 +1354,7 @@ async def upload_catalog(request: Request):
 @app.websocket("/ws/vnc/{sid}")
 async def vnc_ws(ws: WebSocket, sid: int):
     """WebSocket <-> TCP bridge so noVNC in the browser can reach the iDRAC VNC server."""
-    if not _valid_token(ws.cookies.get(COOKIE)):
+    if not ws_session(ws, "operator"):
         await ws.close(code=4401)
         return
     row = poller.server_row(sid)
@@ -1065,9 +1444,26 @@ def put_settings(body: dict):
 
 
 @app.get("/api/audit", dependencies=[Depends(require_auth)])
-def audit_log(limit: int = 200):
+def audit_log(limit: int = 300):
     return db.q("SELECT a.*, s.name FROM audit a LEFT JOIN servers s ON s.id=a.server_id "
-                "ORDER BY a.id DESC LIMIT ?", (limit,))
+                "ORDER BY a.id DESC LIMIT ?", (min(limit, 5000),))
+
+
+@app.get("/api/audit/export", dependencies=[Depends(require_auth)])
+def audit_export():
+    import csv
+    import io
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["time", "user", "address", "server", "action", "detail", "ok"])
+    for r in db.q("SELECT a.*, s.name FROM audit a LEFT JOIN servers s ON s.id=a.server_id ORDER BY a.id DESC"):
+        w.writerow([time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["ts"])), r.get("user") or "", r.get("ip") or "",
+                    r.get("name") or (r["server_id"] or ""), r["action"],
+                    # neutralise spreadsheet formulas in user-controlled text
+                    ("'" + r["detail"]) if (r["detail"] or "")[:1] in "=+-@" else r["detail"], "yes" if r["ok"] else "no"])
+    db.audit(None, "audit_exported", "")
+    return Response(buf.getvalue(), media_type="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="bmc-hub-activity-{time.strftime("%Y%m%d")}.csv"'})
 
 
 # ---------------------------------------------------------------- pages
@@ -1077,7 +1473,10 @@ def index():
 
 
 @app.get("/console/{sid}")
-def console_page(sid: int):
+def console_page(sid: int, request: Request):
+    s, _ = _session(request)
+    if not s or auth.RANK[s["user"]["role"]] < auth.RANK["operator"]:
+        return RedirectResponse("/#/login", status_code=302)
     kvmproxy.log(sid, "VNC fallback console window opened (not Dell's viewer)")
     return _page("console.html")
 
@@ -1272,7 +1671,7 @@ async def kvm_ws_any(ws: WebSocket, path: str):
 
 async def _kvm_ws(ws: WebSocket):
     """The Dell viewer's KVM socket: it was told the KVM is on the Hub, so relay it to the iDRAC's :5900."""
-    if not _valid_token(ws.cookies.get(COOKIE)):
+    if not ws_session(ws, "operator"):
         await ws.close(code=4401)
         return
     try:
@@ -1292,7 +1691,9 @@ async def _kvm_ws(ws: WebSocket):
 async def kvm_fallback(path: str, request: Request):
     """Files the Dell viewer asks for by absolute path (/js/..., /images/...) while a console is open."""
     sid = request.cookies.get(KVM_COOKIE)
-    if sid and sid.isdigit() and _valid_token(request.cookies.get(COOKIE)) and poller.server_row(int(sid)) \
+    sess, _ = _session(request)
+    if sid and sid.isdigit() and sess and auth.RANK[sess["user"]["role"]] >= auth.RANK["operator"] \
+            and poller.server_row(int(sid)) \
             and not path.startswith(("api/", "static/", "novnc/", "ws/")):
         return await _kvm_http(int(sid), request, path)
     raise HTTPException(404, "Not found")
