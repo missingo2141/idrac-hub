@@ -104,7 +104,18 @@ def main():
     ap.add_argument("--port", type=int)
     ap.add_argument("--http-only", action="store_true")
     ap.add_argument("--log", help="append output to this file (used by the Windows service)")
+    ap.add_argument("--reset-password", action="store_true",
+                    help="forget the Hub password and sign everyone out; servers and their logins are kept")
     a = ap.parse_args()
+    if a.reset_password:
+        import sqlite3
+        data = os.environ.get("IDRAC_HUB_DATA", os.path.join(HERE, "data"))
+        con = sqlite3.connect(os.path.join(data, "idrac_hub.db"))
+        con.execute("DELETE FROM settings WHERE key='admin_hash'")
+        con.execute("DELETE FROM sessions")
+        con.commit()
+        print("Hub password cleared. Open the Hub in your browser now and set a new one.")
+        return
     if a.port:
         os.environ["PORT"] = str(a.port)
     if a.http_only:

@@ -138,3 +138,13 @@ app/poller.py      background polling, issue detection, fan-policy engine
 static/            web UI (no build step); console.html = noVNC viewer
 vendor/novnc       noVNC 1.5.0 (MPL-2.0)
 ```
+
+## Forgot the Hub password?
+
+On the Windows server, in PowerShell as Administrator:
+
+```powershell
+C:\iDRACHub\venv\Scripts\python.exe C:\iDRACHub\serve.py --reset-password
+```
+
+Then open the Hub and set a new password. Your servers and their saved logins are kept.
