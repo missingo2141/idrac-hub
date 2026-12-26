@@ -1,10 +1,14 @@
-# iDRAC Hub
+# BMC Hub (formerly iDRAC Hub)
 
-A self-hosted web app for managing many Dell iDRACs from one screen.
+A self-hosted web app for managing many servers' management controllers from one screen: Dell iDRAC, HPE iLO,
+Lenovo XClarity, Supermicro, Fujitsu iRMC, Cisco CIMC and any other Redfish or IPMI BMC. It also includes a
+network scanner with exportable reports. The install folder and service keep the old `iDRACHub` names, so
+updates carry straight on.
 
-- **Dashboard** for every iDRAC: health, open issues, CPU and inlet temperatures, fan speeds, power draw and a temperature sparkline. Servers can be put in groups.
-- **Saved logins**: passwords are encrypted at rest, and an admin password protects the Hub itself.
-- **Network scanner** (like Advanced IP Scanner). For every device that answers it shows the name (NetBIOS / reverse DNS), the manufacturer (from the MAC address and TLS certificate), the MAC address, the device type and its open ports. iDRACs (iDRAC7, 8 and 9), CMCs, iLOs and other BMCs are highlighted, and you can add them one at a time or several at once.
+- **Dashboard** for every server: health, open issues, CPU and inlet temperatures, fan speeds, power draw and a temperature sparkline. Servers can be put in groups.
+- **Any brand of BMC** (see *Supported management controllers*): auto-detected, polled over Redfish, or plain IPMI for older boards.
+- **Locked-down sign-in**: named accounts with roles, mandatory authenticator-app 2FA, lockouts, short sessions and an audit trail. Saved BMC passwords are encrypted at rest (see *Security*).
+- **Network scanner and reports**: scans the Hub's own networks, typed ranges, or every private range. For each device it reads open ports, service banners, TLS certificates, Windows name, domain and build, SNMP, UPnP, mDNS and NetBIOS, without logging in. It flags security findings, keeps a history, compares two scans, and exports HTML/CSV/JSON reports.
 - **Command-line actions as buttons**: forced fan speed, return to automatic fans, the third-party PCIe cooling toggle, iDRAC9 thermal settings, power actions, one-time boot, the identify LED, iDRAC restart and clearing the SEL.
 - **Fan policy run by the Hub**: a static % or a temperature curve, with a failsafe. If a temperature goes over the limit, or the iDRAC can't be read, fan control goes back to the iDRAC.
 - **Bulk actions** across the servers you select: power, fans, LED or any racadm command.
@@ -83,6 +87,36 @@ apt install python3-venv ipmitool
 
 Everything lives in `./data` (`C:\iDRACHub\data` on Windows): the database, `secret.key` (the credential encryption key) and the TLS cert. **Back up `data/` as a whole.** The saved passwords can't be decrypted without `secret.key`.
 
+## Supported management controllers
+
+| Vendor | Detected as | Monitoring, power, LED, logs, inventory, virtual media | Fan control | Console |
+|---|---|---|---|---|
+| Dell | iDRAC7/8/9/10 | Redfish (+ racadm over SSH for the richest inventory) | Yes (IPMI raw; thermal settings on iDRAC9 3.34+) | Embedded in the Hub |
+| HPE | iLO 4/5/6 | Redfish (IML log, iLO licence) | No (iLO doesn't allow it) | Opens iLO's HTML5 console |
+| Lenovo | XClarity Controller / IMM2 | Redfish | No | Opens XCC's console |
+| Supermicro | X10/X11/X12/H11/H12 BMC | Redfish; IPMI on older boards | Yes (IPMI fan mode + zone duty) | Opens the BMC's HTML5 iKVM |
+| Fujitsu, Cisco, Huawei/xFusion, Inspur, Gigabyte, ASRock Rack, ASUS, Intel, AMI MegaRAC, OpenBMC | by Redfish / IPMI vendor IDs | Redfish, or IPMI | No | Opens the BMC's web console |
+| Anything else with IPMI 2.0 | "IPMI controller" | IPMI: sensors, power, boot device, identify, SEL, FRU | No | — |
+
+When adding a server, **Advanced** lets you force Redfish or IPMI. "Automatic" tries Redfish first, falls back to IPMI, and re-checks Redfish every 10 minutes.
+
+## Network scanner
+
+- **What to scan**: tick the Hub's own networks, type ranges (`10.0.0.0/24`, `10.0.0.10-60`, single IPs), add exclusions, or tick a whole **private range**. Private ranges are swept in two stages: first find which /24 networks answer at a gateway address (`.1` / `.254`) or appear in the ARP table, then scan only those. Rough times: 192.168.x.x about 15 s, 172.16–31.x.x about 1 min, 10.x.x.x 10–15 min.
+- **Port profiles**: Quick (23 ports), Standard (104, recommended), Deep (411). Live hosts are found first, so the deep profile only runs against devices that exist.
+- **Detail gathered (all read-only, no logins)**:
+  - service banners (SSH/FTP/SMTP/VNC/MySQL/Redis versions);
+  - TLS certificate subject, issuer, alternative names, expiry, key and TLS version;
+  - web title and server header;
+  - Windows computer name, domain, DNS name and build (from the SMB handshake);
+  - SNMP description, name and location (with the community strings you give);
+  - UPnP model, manufacturer and serial; mDNS names and services; NetBIOS;
+  - reverse DNS, MAC and manufacturer;
+  - IPMI version and anonymous-login status; Redfish vendor for any BMC.
+- **Findings**: Telnet/FTP/rsh open, readable SNMP, IPMI anonymous login, unauthenticated databases and Docker API, SMBv1-only, expired or weak certificates, BMC web pages on plain HTTP, and more, each graded high, medium, low or info.
+- **History & reports**: the last 100 scans are kept. Each exports as a self-contained **HTML report** (opens anywhere, prints cleanly), **CSV** (one row per device) or **JSON** (everything). **Compare** any two scans to see new, missing and changed devices.
+- Scan only networks you're responsible for.
+
 ## Prepare each iDRAC
 
 | Feature | iDRAC setting |
@@ -109,13 +143,48 @@ Use an iDRAC account with Administrator privileges if you want to use every feat
 
 ## Security
 
-- Run the Hub on your management network. **Don't port-forward it to the internet**: it holds admin logins for all your servers. For remote access, use Tailscale, WireGuard or similar.
-- iDRAC TLS certificates aren't verified, because iDRACs ship with self-signed certificates.
-- To use your own reverse proxy, set `HTTP_ONLY=1` and terminate TLS there. The proxy needs WebSocket support for the embedded console.
+The Hub holds admin logins for every server, so its own sign-in is deliberately strict.
+
+- **Accounts and roles**:
+  - viewer: read-only;
+  - operator: power, console, fans, scans;
+  - admin: users, servers, settings, raw racadm/IPMI/SSH and Redfish writes.
+- **Passwords**: Argon2id hashing, 12+ characters, common passwords refused.
+- **2FA is mandatory** for every account: authenticator app (TOTP), with codes that can't be reused, plus 10 single-use recovery codes (stored hashed). New users get a temporary password and enrol at first sign-in.
+- **Brute force**: 5 wrong attempts lock an account for 15 min, doubling each time up to a day. 15 failures from one address block that address. Unknown usernames behave identically, so accounts can't be probed.
+- **Sessions**:
+  - only a hash of each session token is stored;
+  - cookies are `HttpOnly`, `SameSite=Strict`, `Secure` with the `__Host-` prefix, and end when the browser closes;
+  - sessions also end after 30 idle minutes or 12 hours (both adjustable), and on password, role or 2FA changes;
+  - you can see and sign out your other devices.
+- **Re-confirmation**: changing users, servers, security settings or updates, and running raw commands, ask for your password and a fresh 2FA code (valid 10 minutes).
+- **Browser protections**: requests that don't come from the Hub's own page are refused (cross-site request forgery). The Hub's pages send a strict Content Security Policy plus `nosniff`, `X-Frame-Options` and `Referrer-Policy` headers.
+- **IP allowlist** (Settings → Security). It can't be set in a way that locks out your current address.
+- **At rest**:
+  - BMC passwords and 2FA secrets are encrypted (Fernet).
+  - On Windows the key is wrapped with **DPAPI**, so it only works on that machine, and the data folder is restricted to SYSTEM and Administrators.
+  - Deleted records are overwritten (`secure_delete`).
+  - Back up the key with `serve.py --export-key`.
+- **Audit**: every sign-in, failure, change, command and export is in Activity, with the user and address (exportable as CSV).
+- **Network**: run the Hub on your management network. Don't port-forward it to the internet; use Tailscale, WireGuard or similar for remote access. BMC TLS certificates aren't verified, because BMCs ship with self-signed ones. To use your own reverse proxy, set `HTTP_ONLY=1` and terminate TLS there (WebSocket support is needed for consoles).
+
+### Recovery (on the Hub's own computer, PowerShell as Administrator)
+
+```powershell
+cd C:\iDRACHub
+.\venv\Scripts\python.exe serve.py --reset-password    # new password for an account; clears its 2FA, signs it out
+.\venv\Scripts\python.exe serve.py --list-users
+.\venv\Scripts\python.exe serve.py --unlock admin      # clear lockouts
+.\venv\Scripts\python.exe serve.py --clear-allowlist   # if the IP allowlist locked you out
+.\venv\Scripts\python.exe serve.py --export-key        # print the encryption key for your backup
+```
+
+**Upgrading from the single-password version**: your old password becomes the account **`admin`**. At the first sign-in you choose a 12+ character password and set up 2FA.
 
 ## Testing without hardware
 
-`mock/mock_idrac.py` is a fake iDRAC9 Redfish service:
+`mock/mock_vendor.py hpe|lenovo|supermicro|openbmc <ip>` imitates those vendors' BMCs (Redfish layout, log locations, LED and reset quirks).
+`mock/mock_idrac8.py` is an iDRAC8-style front with the legacy web API and the HTML5 viewer. `mock/mock_idrac.py` is a fake iDRAC9 Redfish service:
 ```bash
 openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=mock -keyout /tmp/k -out /tmp/c
 python3 -m uvicorn mock.mock_idrac:app --host 127.0.0.2 --port 443 --ssl-keyfile /tmp/k --ssl-certfile /tmp/c
@@ -129,11 +198,17 @@ The iDRAC7/8 HTML5 console relay follows the approach of [Rust Drac](https://git
 ## Layout
 
 ```
-app/main.py        API + WebSocket VNC bridge
-app/redfish.py     Redfish client (sessions, thermal, power, logs, screenshot, KVM session)
-app/ipmi.py        ipmitool wrapper + Dell fan raw commands
-app/ssh.py         racadm over SSH
-app/discovery.py   network scanner
+app/main.py        API, roles/permissions, security headers, WebSocket bridges
+app/auth.py        accounts, Argon2id, TOTP 2FA, lockouts, sessions
+app/crypto.py      encryption at rest (DPAPI-wrapped key on Windows)
+app/vendors.py     vendor detection + per-vendor capabilities
+app/redfish.py     Redfish client for any vendor (+ Dell OEM extras)
+app/rfinventory.py hardware inventory over Redfish
+app/ipmi.py        IPMI: raw commands, Dell/Supermicro fans, IPMI-only polling (ipmi_ops.py)
+app/ssh.py         racadm / BMC CLI over SSH
+app/discovery.py   network scanner (stages, classification, findings, history)
+app/probes.py      banner / TLS / SMB / SNMP / mDNS / UPnP / IPMI probes
+app/reports.py     HTML / CSV / JSON scan reports
 app/poller.py      background polling, issue detection, fan-policy engine
 static/            web UI (no build step); console.html = noVNC viewer
 vendor/novnc       noVNC 1.5.0 (MPL-2.0)
@@ -141,10 +216,4 @@ vendor/novnc       noVNC 1.5.0 (MPL-2.0)
 
 ## Forgot the Hub password?
 
-On the Windows server, in PowerShell as Administrator:
-
-```powershell
-C:\iDRACHub\venv\Scripts\python.exe C:\iDRACHub\serve.py --reset-password
-```
-
-Then open the Hub and set a new password. Your servers and their saved logins are kept.
+See *Security → Recovery* above: `serve.py --reset-password` on the Hub's computer. Your servers and their saved logins are kept.
