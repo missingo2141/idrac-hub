@@ -1480,36 +1480,128 @@ async def vnc_ws(ws: WebSocket, sid: int):
         pass
 
 
-# ---------------------------------------------------------------- discovery
+# ---------------------------------------------------------------- discovery / network scanner
 class ScanIn(BaseModel):
-    targets: str
+    targets: str = ""            # CIDRs, ranges (10.0.0.1-50), single IPs, comma/space separated
+    local: bool = False          # every subnet on the Hub's network interfaces
+    private: list[str] = []      # "192.168.0.0/16", "172.16.0.0/12", "10.0.0.0/8": two-stage sweep
+    exclude: str = ""
+    profile: str = "standard"    # quick | standard | deep
+    snmp: list[str] = ["public"]
+    probes: bool = True          # banners, TLS, SMB, SNMP, mDNS, UPnP
 
 
 @app.get("/api/discovery/subnets", dependencies=[Depends(require_auth)])
 def subnets():
-    return discovery.local_subnets()
+    return {"local": discovery.local_subnets(), "private": discovery.PRIVATE,
+            "profiles": {k: len(v) for k, v in __import__("app.probes", fromlist=["x"]).PROFILES.items()}}
 
 
 @app.post("/api/discovery/scan", dependencies=[Depends(require_auth)])
-async def start_scan(body: ScanIn):
+async def start_scan(body: ScanIn, request: Request):
     if discovery.state["running"]:
-        raise HTTPException(409, "Scan already running")
+        raise HTTPException(409, "A scan is already running")
+    if body.profile not in ("quick", "standard", "deep"):
+        raise HTTPException(400, "Unknown profile")
+    if any(p not in discovery.PRIVATE for p in body.private):
+        raise HTTPException(400, "Unknown private range")
+    if any(len(c) > 64 or not c.isprintable() for c in body.snmp):
+        raise HTTPException(400, "Bad SNMP community")
+    opts = body.model_dump()
     try:
-        discovery.expand(body.targets)
+        direct, sweeps, _ = discovery.plan_targets(opts)
+        n = len(discovery.expand(direct)) if direct else 0
+        discovery.excluded(opts)
     except ValueError as e:
-        raise HTTPException(400, str(e))
+        raise HTTPException(400, f"Couldn't read the addresses: {e}")
+    if not n and not sweeps:
+        raise HTTPException(400, "Choose at least one network, range or address.")
+    user = request.state.session["user"]["username"]
+    db.audit(None, "scan_started", f"{body.profile}: {body.targets or ''} local={body.local} private={body.private}")
     # keep a reference: un-referenced asyncio tasks can be garbage-collected mid-run
-    app.state.scan_task = asyncio.create_task(discovery.scan(body.targets))
-    await asyncio.sleep(0.05)
-    return {"ok": True, "total": discovery.state["total"]}
+    app.state.scan_task = asyncio.create_task(discovery.scan(opts, user))
+    await asyncio.sleep(0.1)
+    return {"ok": True, "scan_id": discovery.state.get("scan_id")}
+
+
+@app.post("/api/discovery/cancel", dependencies=[Depends(require_auth)])
+def cancel_scan():
+    discovery.CANCEL["flag"] = True
+    return {"ok": True}
+
+
+def _mark_saved(results):
+    known = {r["host"] for r in db.q("SELECT host FROM servers")}
+    return [dict(r, saved=r["ip"] in known) for r in results]
 
 
 @app.get("/api/discovery/status", dependencies=[Depends(require_auth)])
-def scan_status():
-    known = {r["host"] for r in db.q("SELECT host FROM servers")}
+def scan_status(full: bool = True):
     st = dict(discovery.state)
-    st["results"] = [dict(r, saved=r["ip"] in known) for r in st["results"]]
+    st["results"] = _mark_saved(st["results"]) if full else []
+    st["found"] = len(discovery.state["results"])
     return st
+
+
+def _scan_row(scan_id, with_results=True):
+    r = db.q("SELECT * FROM scans WHERE id=?", (scan_id,), one=True)
+    if not r:
+        raise HTTPException(404, "No such scan")
+    for k in ("summary", "notes"):
+        r[k] = json.loads(r[k]) if r.get(k) else None
+    r["results"] = json.loads(r["results"] or "[]") if with_results else None
+    return r
+
+
+@app.get("/api/scans", dependencies=[Depends(require_auth)])
+def scans_list():
+    rows = db.q("SELECT id, started, finished, user, targets, profile, status, summary FROM scans ORDER BY id DESC")
+    for r in rows:
+        r["summary"] = json.loads(r["summary"]) if r.get("summary") else None
+    return {"scans": rows}
+
+
+@app.get("/api/scans/{scan_id}", dependencies=[Depends(require_auth)])
+def scan_get(scan_id: int):
+    r = _scan_row(scan_id)
+    r["results"] = _mark_saved(r["results"])
+    return r
+
+
+@app.delete("/api/scans/{scan_id}", dependencies=[Depends(require_auth)])
+def scan_delete(scan_id: int):
+    _scan_row(scan_id, False)
+    db.execute("DELETE FROM scans WHERE id=?", (scan_id,))
+    db.audit(None, "scan_deleted", str(scan_id))
+    return {"ok": True}
+
+
+@app.get("/api/scans/{scan_id}/export", dependencies=[Depends(require_auth)])
+def scan_export(scan_id: int, fmt: str = "html"):
+    from . import reports
+    r = _scan_row(scan_id)
+    stamp = time.strftime("%Y%m%d-%H%M", time.localtime(r["started"] or 0))
+    if fmt == "csv":
+        body, mt, ext = reports.to_csv(r), "text/csv", "csv"
+    elif fmt == "json":
+        body, mt, ext = reports.to_json(r), "application/json", "json"
+    elif fmt == "html":
+        body, mt, ext = reports.to_html(r), "text/html", "html"
+    else:
+        raise HTTPException(400, "fmt must be csv, json or html")
+    db.audit(None, "scan_exported", f"#{scan_id} as {ext}")
+    return Response(body, media_type=mt + "; charset=utf-8", headers={
+        "Content-Disposition": f'attachment; filename="network-scan-{stamp}.{ext}"',
+        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"})
+
+
+@app.get("/api/scans/compare/{a}/{b}", dependencies=[Depends(require_auth)])
+def scan_compare(a: int, b: int):
+    A, B = _scan_row(a), _scan_row(b)
+    if (A["started"] or 0) > (B["started"] or 0):
+        A, B = B, A
+    return {"older": {k: A[k] for k in ("id", "started", "targets")}, "newer": {k: B[k] for k in ("id", "started", "targets")},
+            **discovery.compare(A["results"], B["results"])}
 
 
 # ---------------------------------------------------------------- settings / audit

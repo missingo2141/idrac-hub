@@ -34,7 +34,7 @@ def ensure_cert(crt, key):
         pass
     names = [x509.DNSName(host), x509.DNSName("localhost")] + \
             [x509.IPAddress(ipaddress.ip_address(i)) for i in sorted(ips)]
-    subj = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "iDRAC Hub")])
+    subj = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "BMC Hub")])
     now = datetime.datetime.now(datetime.timezone.utc)
     cert = (x509.CertificateBuilder().subject_name(subj).issuer_name(subj).public_key(k.public_key())
             .serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(days=1))

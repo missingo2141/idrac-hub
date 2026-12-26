@@ -852,90 +852,195 @@ function tabEdit(T, id, s) {
 }
 
 // ------------------------------------------------------------------ discovery
+const SEVC = {high: "crit", medium: "warn", low: "", info: ""};
+async function downloadFile(url, fallbackName) {
+  try { const r = await fetch(url, {credentials: "same-origin"}); if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
+    const cd = r.headers.get("content-disposition") || ""; const name = (/filename="([^"]+)"/.exec(cd) || [])[1] || fallbackName;
+    const a = document.createElement("a"); a.href = URL.createObjectURL(await r.blob()); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); }
+  catch (e) { toast("Download failed: " + e.message, 1); }
+}
+function worstFinding(r) { return (r.findings || []).find(f => f.severity !== "info"); }
+
 async function renderDiscover() {
   const mine = gen;
-  const nets = await api("GET", "/api/discovery/subnets").catch(() => []);
+  const view = sessionStorage.getItem("discview") || "scan";
+  const info = await api("GET", "/api/discovery/subnets").catch(() => ({local: [], private: {}, profiles: {}}));
   if (mine !== gen) return;
-  app.innerHTML = `<h1>Discover iDRACs</h1><div class="panel">
-    <p class="muted">Finds every device that answers and shows its name, manufacturer, MAC address and open ports. iDRACs, CMCs and other server management controllers are highlighted and can be added. Use CIDR (192.168.0.0/24), ranges (10.0.0.10-60) or single IPs, comma separated.</p>
-    ${nets.length ? `<div class="chips" style="margin-bottom:8px">${nets.map(n => `<span class="chip" data-n="${esc(n.cidr)}">${esc(n.cidr)} <span class="muted">${esc(n.iface)}</span></span>`).join("")}</div>` : ""}
-    <div class="row"><input id="tg" class="grow mono" placeholder="192.168.1.0/24"><button class="primary" id="scan">Scan</button></div>
-    <div class="progress" id="pg" hidden><i style="width:0"></i></div><div id="scanstate"></div><div id="res"></div></div>
+  const saved = JSON.parse(localStorage.getItem("scanopts") || "{}");
+  app.innerHTML = `<h1>Network scanner</h1>
+    <div class="tabs"><a href="#" data-dv="scan" class="${view === "scan" ? "active" : ""}">Scan</a><a href="#" data-dv="history" class="${view === "history" ? "active" : ""}">History & reports</a></div>
+    <div id="dv"></div>`;
+  document.querySelectorAll("[data-dv]").forEach(a => a.onclick = e => { e.preventDefault(); sessionStorage.setItem("discview", a.dataset.dv); renderDiscover(); });
+  if (view === "history") return renderScanHistory($("#dv"));
+  const loc = info.local || [];
+  $("#dv").innerHTML = `<div class="panel">
+    <div class="cols" style="gap:18px">
+      <div><h3 style="margin-top:0">Networks to scan</h3>
+        ${loc.length ? `<label style="display:flex;gap:6px;align-items:center;color:var(--text)"><input type="checkbox" id="alllocal" style="width:auto"> <b>All of this Hub's networks</b></label>
+          <div class="chips" style="margin:6px 0 10px">${loc.map(n => `<label class="chip" style="display:inline-flex;gap:6px;align-items:center"><input type="checkbox" class="ln" value="${esc(n.cidr)}" style="width:auto"> ${esc(n.cidr)} <span class="muted">${esc(n.iface)}</span></label>`).join("")}</div>` :
+          `<p class="muted">No local networks detected.</p>`}
+        <label style="margin-top:6px">Every private address range <span class="muted">(finds the networks in use first, then scans those)</span></label>
+        <div class="chips">${Object.entries(info.private || {}).map(([k, v]) => `<label class="chip" style="display:inline-flex;gap:6px;align-items:center"><input type="checkbox" class="pr" value="${esc(k)}" style="width:auto"> ${esc(v)}
+          <span class="muted">${k.startsWith("10.") ? "slow: 10-15 min" : k.startsWith("172") ? "~1 min" : "~15 s"}</span></label>`).join("")}</div>
+        <label>Other addresses</label><input id="tg" class="mono" placeholder="10.20.0.0/24, 10.30.1.10-60, 192.168.50.7" value="${esc(saved.targets || "")}">
+        <label>Skip these</label><input id="ex" class="mono" placeholder="e.g. 192.168.1.1, 192.168.1.200-254" value="${esc(saved.exclude || "")}"></div>
+      <div><h3 style="margin-top:0">How deep</h3>
+        <label>Ports</label><select id="prof">
+          <option value="quick">Quick - ${info.profiles?.quick || 23} common ports</option>
+          <option value="standard">Standard - ${info.profiles?.standard || 104} ports (recommended)</option>
+          <option value="deep">Deep - ${info.profiles?.deep || 411} ports (slower)</option></select>
+        <label style="display:flex;gap:6px;align-items:center;color:var(--text);margin-top:12px"><input type="checkbox" id="probes" style="width:auto" ${saved.probes === false ? "" : "checked"}>
+          Identify devices in detail <span class="muted">(service banners, TLS certificates, Windows/SMB, SNMP, UPnP, mDNS, IPMI)</span></label>
+        <label>SNMP community strings to try <span class="muted">(read-only)</span></label><input id="snmp" class="mono" value="${esc((saved.snmp || ["public"]).join(", "))}">
+        <p class="muted" style="font-size:12px">Everything is read-only and unauthenticated: the scanner never logs in to anything. Only scan networks you're responsible for.</p>
+        <div class="row" style="margin-top:12px"><button class="primary" id="scan" ${can("operator") ? "" : "disabled title='Needs an operator account'"}>Start scan</button><button id="cancel" hidden>Cancel</button></div></div></div>
+    <div class="progress" id="pg" hidden style="margin-top:14px"><i style="width:0"></i></div><div id="scanstate"></div></div>
+    <div id="results" style="margin-top:14px"></div>
     <div class="panel" style="margin-top:14px"><h2>Diagnose one address</h2>
       <p class="muted">Steps through every check (network, TLS, Redfish, login, SSH, IPMI) and shows exactly where it fails.</p>
-      <div class="row"><input id="dg_ip" class="mono" placeholder="iDRAC IP" style="max-width:180px"><input id="dg_u" placeholder="user (optional)" value="root" style="max-width:140px">
+      <div class="row"><input id="dg_ip" class="mono" placeholder="BMC IP" style="max-width:180px"><input id="dg_u" placeholder="user (optional)" style="max-width:140px">
         <input id="dg_p" type="password" placeholder="password (optional)" style="max-width:180px"><button id="dg_go">Diagnose</button></div><div id="dg_out"></div></div>`;
-  app.querySelectorAll("[data-n]").forEach(c => c.onclick = () => $("#tg").value = c.dataset.n);
+  $("#prof").value = saved.profile || "standard";
+  const syncAll = () => { const a = $("#alllocal"); if (a) a.checked = [...document.querySelectorAll(".ln")].every(c => c.checked); };
+  document.querySelectorAll(".ln").forEach(c => { c.checked = saved.nets ? saved.nets.includes(c.value) : true; c.onchange = syncAll; });
+  document.querySelectorAll(".pr").forEach(c => { c.checked = (saved.private || []).includes(c.value); });
+  syncAll(); if ($("#alllocal")) $("#alllocal").onchange = e => document.querySelectorAll(".ln").forEach(c => c.checked = e.target.checked);
   const diagIp = ip => { $("#dg_ip").value = ip; runDiag($("#dg_out"), {host: ip, username: $("#dg_u").value || null, password: $("#dg_p").value || null}); $("#dg_out").scrollIntoView({behavior: "smooth"}); };
   $("#dg_go").onclick = () => diagIp($("#dg_ip").value.trim());
-  let fails = 0;
+  let fails = 0, shownScan = null;
   const poll = async () => {
     if (mine !== gen || !$("#pg")) return;
     let st;
-    try { st = await api("GET", "/api/discovery/status"); fails = 0; if (mine !== gen) return; }
-    catch (e) {
-      fails++;
-      $("#scanstate").innerHTML = `<div class="callout">Lost contact with the hub (${esc(e.message)}). ${fails > 3 ? "It may have crashed and restarted — check Settings → Hub log." : "Retrying…"}</div>`;
-      if (fails < 30) setTimeout(poll, 2000);
-      return;
-    }
-    $("#scan").disabled = st.running;
-    $("#pg").hidden = !st.total; $("#pg i").style.width = (st.total ? st.progress / st.total * 100 : 0) + "%";
-    const R = st.results;
+    try { st = await api("GET", "/api/discovery/status?full=" + (window._scanFull ? 1 : 0)); fails = 0; if (mine !== gen) return; }
+    catch (e) { fails++; $("#scanstate").innerHTML = `<div class="callout">Lost contact with the Hub (${esc(e.message)}). Retrying…</div>`; if (fails < 30) setTimeout(poll, 2000); return; }
+    $("#scan").disabled = st.running || !can("operator"); $("#cancel").hidden = !st.running;
+    $("#pg").hidden = !st.running; $("#pg i").style.width = (st.total ? st.progress / st.total * 100 : 0) + "%";
     const secs = st.started ? Math.round(((st.finished || Date.now() / 1000) - st.started)) : 0;
-    const bmcs = R.filter(r => r.is_bmc);
-    $("#scanstate").innerHTML = (st.error ? `<div class="callout">Scan failed: ${esc(st.error)}</div>` : "") +
-      (st.running ? `<p>${esc(st.phase || "Scanning")} <b>${esc(st.targets)}</b> — ${st.progress}/${st.total} checked · ${st.alive || Object.keys(R).length} alive so far · ${secs}s</p>` :
-       st.total ? `<p>Finished <b>${esc(st.targets)}</b> in ${secs}s — <b>${R.length}</b> devices alive, <b>${bmcs.length}</b> server management controller${bmcs.length === 1 ? "" : "s"} (iDRAC / CMC / BMC).</p>` : "") +
-      ((st.notes || []).length ? `<div class="callout">${st.notes.map(esc).join("<br>")}</div>` : "") +
-      (!st.running && st.total && !R.length ? `<div class="callout">Nothing answered in this range. Either this server can't reach that subnet/VLAN, or traffic is blocked. Use <b>Diagnose one address</b> below with a known IP to see why.</div>` : "");
-    const f = (window._scanFilter ||= {bmc: false, q: ""});
-    const shown = R.map((r, i) => [r, i]).filter(([r]) => (!f.bmc || r.is_bmc) &&
-      (!f.q || [r.ip, r.name, r.hostname, r.manufacturer, r.vendor, r.mac, r.type, r.product, r.details].join(" ").toLowerCase().includes(f.q.toLowerCase())));
-    const portNames = {21:"FTP",22:"SSH",23:"Telnet",53:"DNS",80:"HTTP",139:"NetBIOS",443:"HTTPS",445:"SMB",554:"RTSP",631:"IPP",990:"FTPS",1883:"MQTT",3389:"RDP",5900:"VNC",5901:"VNC",8006:"Proxmox",8080:"8080",8096:"Jellyfin",8443:"8443",8883:"MQTTS",9100:"Print",32400:"Plex"};
-    if (!R.length) { $("#res").innerHTML = ""; }
-    else {
-      if (!$("#scanfilter")) $("#res").insertAdjacentHTML("beforebegin", `<div class="row" id="scanfilter" style="margin:6px 0 10px">
-        <label style="margin:0;display:flex;gap:6px;align-items:center;color:var(--text)"><input type="checkbox" id="f_bmc" style="width:auto"> Only iDRACs / BMCs</label>
-        <input id="f_q" placeholder="Filter by name, IP, manufacturer, MAC…" class="grow"></div>`);
-      $("#f_bmc").checked = f.bmc; $("#f_bmc").onchange = e => { f.bmc = e.target.checked; poll(); };
-      $("#f_q").oninput = e => { f.q = e.target.value; clearTimeout(window._fq); window._fq = setTimeout(poll, 250); };
-      $("#res").innerHTML = `<div style="overflow-x:auto"><table><tr><th></th><th>IP</th><th>Name</th><th>Manufacturer</th><th>MAC address</th><th>Type / details</th><th>Open ports</th><th></th></tr>${shown.map(([r, i]) => `<tr style="${r.is_bmc ? "background:#15202c" : ""}">
-        <td>${r.is_bmc && !r.saved ? `<input type="checkbox" style="width:auto" data-pick="${i}">` : ""}</td>
-        <td class="mono" style="white-space:nowrap">${r.ports.some(p => [80, 443, 8443, 8080].includes(p)) ? `<a href="${r.ports.includes(443) ? "https" : "http"}://${esc(r.ip)}${r.ports.includes(443) || r.ports.includes(80) ? "" : r.ports.includes(8443) ? ":8443" : ":8080"}/" target="_blank" rel="noopener">${esc(r.ip)}</a>` : esc(r.ip)}</td>
-        <td>${esc(r.name || "")}${r.hostname && r.name !== r.hostname ? `<div class="muted" style="font-size:11px">${esc(r.hostname)}</div>` : ""}</td>
-        <td>${esc(r.manufacturer || "")}${r.vendor && r.vendor !== r.manufacturer ? `<div class="muted" style="font-size:11px">NIC: ${esc(r.vendor)}</div>` : ""}</td>
-        <td class="mono" style="font-size:12px;white-space:nowrap">${esc(r.mac || "—")}</td>
-        <td>${r.is_bmc ? `<span class="badge ok">${esc(r.kind)}</span> ` : ""}${esc(r.product || r.type || "")}${r.service_tag ? ` · <span class="mono">${esc(r.service_tag)}</span>` : ""}${r.redfish ? ` · Redfish ${esc(r.redfish)}` : ""}
-          ${r.details ? `<div class="muted" style="font-size:11px">${esc(r.details)}</div>` : ""}</td>
-        <td style="font-size:11px">${r.ports.map(p => `<span class="badge">${portNames[p] || p}</span>`).join(" ")}${r.ipmi ? ` <span class="badge">IPMI</span>` : ""}</td>
-        <td style="white-space:nowrap">${r.saved ? `<span class="badge ok">Saved</span>` : r.is_bmc ? `<button data-add="${i}">Add</button>` : ""} ${r.ports.includes(443) || r.is_bmc ? `<button data-diag="${i}">Diagnose</button>` : ""}</td></tr>`).join("")}</table></div>
-        ${bmcs.some(r => !r.saved) ? `<div class="row" style="margin-top:12px"><button id="addsel">Add ticked iDRACs with one login…</button></div>` : ""}`;
-    }
-    $("#res").querySelectorAll("[data-add]").forEach(b => b.onclick = () => { const r = R[+b.dataset.add]; openAddServer({host: r.ip, name: r.name || r.service_tag || r.ip, group_name: r.kind === "CMC" ? "Chassis" : ""}); });
-    $("#res").querySelectorAll("[data-diag]").forEach(b => b.onclick = () => diagIp(R[+b.dataset.diag].ip));
-    const addsel = $("#addsel"); if (addsel) addsel.onclick = () => bulkAdd([...$("#res").querySelectorAll("[data-pick]:checked")].map(c => R[+c.dataset.pick]));
-    if (st.running) setTimeout(poll, 1000);
+    $("#scanstate").innerHTML = (st.error ? `<div class="callout">${st.error === "Cancelled" ? "Scan cancelled." : "Scan failed: " + esc(st.error)}</div>` : "") +
+      (st.running ? `<p>${esc(st.phase || "Scanning")} — ${st.progress.toLocaleString()}/${st.total.toLocaleString()} · ${st.alive || 0} live hosts${st.networks_found != null ? ` · ${st.networks_found} networks in use` : ""} · ${secs}s</p>` : "") +
+      ((st.notes || []).length ? `<div class="callout info">${st.notes.map(esc).join("<br>")}</div>` : "");
+    if (st.running) { window._scanFull = false; return setTimeout(poll, 1000); }
+    if (st.scan_id && shownScan !== st.scan_id) { shownScan = st.scan_id; showScanResults($("#results"), st.scan_id, diagIp); }
   };
+  $("#cancel").onclick = () => api("POST", "/api/discovery/cancel").catch(e => toast(e.message, 1));
   $("#scan").onclick = async () => {
-    const t = $("#tg").value.trim(); if (!t) return toast("Enter a range, or tap one of your subnets above", 1);
-    $("#scan").disabled = true; $("#scanstate").innerHTML = `<p class="muted">Starting scan…</p>`;
-    try { await api("POST", "/api/discovery/scan", {targets: t}); setTimeout(poll, 300); }
+    const nets = [...document.querySelectorAll(".ln:checked")].map(c => c.value);
+    const body = {targets: [...nets, $("#tg").value.trim()].filter(Boolean).join(", "), exclude: $("#ex").value.trim(),
+      private: [...document.querySelectorAll(".pr:checked")].map(c => c.value), profile: $("#prof").value,
+      probes: $("#probes").checked, snmp: $("#snmp").value.split(/[,\s]+/).filter(Boolean)};
+    localStorage.setItem("scanopts", JSON.stringify({...body, targets: $("#tg").value.trim(), nets}));
+    if (body.private.includes("10.0.0.0/8") && !await confirmBox("Sweeping all of 10.x.x.x checks 65,536 networks and takes 10-15 minutes. Continue?", "Scan", false)) return;
+    $("#scan").disabled = true; $("#scanstate").innerHTML = `<p class="muted">Starting…</p>`; $("#results").innerHTML = "";
+    try { await api("POST", "/api/discovery/scan", body); shownScan = null; setTimeout(poll, 400); }
     catch (e) { $("#scan").disabled = false; $("#scanstate").innerHTML = `<div class="callout">${esc(e.message)}</div>`; }
   };
   poll();
 }
+
+async function showScanResults(box, scanId, diagIp) {
+  let sc; try { sc = await api("GET", `/api/scans/${scanId}`); } catch (e) { box.innerHTML = `<div class="callout">${esc(e.message)}</div>`; return; }
+  const R = sc.results, S = sc.summary || {}, F = S.findings || {};
+  const f = {q: "", bmc: false, issues: false, type: ""};
+  const types = Object.keys(S.types || {});
+  box.innerHTML = `<div class="panel"><div class="row"><h2 class="grow" style="margin:0">${R.length} device${R.length === 1 ? "" : "s"} · ${S.bmcs || 0} BMC${S.bmcs === 1 ? "" : "s"}
+      <span class="muted" style="font-size:13px;font-weight:normal">· ${esc(sc.targets)} · ${new Date(sc.started * 1000).toLocaleString()}</span></h2>
+      <button data-exp="html">Report (HTML)</button><button data-exp="csv">CSV</button><button data-exp="json">JSON</button></div>
+    <div class="row" style="margin:8px 0">${["high", "medium", "low"].map(k => F[k] ? `<span class="badge ${SEVC[k]}">${F[k]} ${k}</span>` : "").join(" ")}</div>
+    <div class="row" style="margin:6px 0 10px"><input id="sq" class="grow" placeholder="Filter: IP, name, type, manufacturer, MAC, OS, port…">
+      <select id="st" style="max-width:220px"><option value="">All types</option>${types.map(t => `<option>${esc(t)}</option>`).join("")}</select>
+      <label style="margin:0;display:flex;gap:6px;align-items:center;color:var(--text)"><input type="checkbox" id="sb" style="width:auto"> BMCs</label>
+      <label style="margin:0;display:flex;gap:6px;align-items:center;color:var(--text)"><input type="checkbox" id="si" style="width:auto"> With findings</label></div>
+    <div id="rt" style="overflow-x:auto"></div><div id="addrow"></div></div>`;
+  box.querySelectorAll("[data-exp]").forEach(b => b.onclick = () => downloadFile(`/api/scans/${scanId}/export?fmt=${b.dataset.exp}`, `scan.${b.dataset.exp}`));
+  const draw = () => {
+    const rows = R.map((r, i) => [r, i]).filter(([r]) => (!f.bmc || r.is_bmc) && (!f.issues || worstFinding(r)) && (!f.type || r.type === f.type) &&
+      (!f.q || [r.ip, r.name, r.hostname, r.manufacturer, r.vendor, r.mac, r.type, r.product, r.os, r.ports.join(" ")].join(" ").toLowerCase().includes(f.q.toLowerCase())));
+    $("#rt").innerHTML = `<table><tr><th></th><th>IP</th><th>Name</th><th>Type</th><th>Manufacturer</th><th>OS</th><th>MAC</th><th>Open ports</th><th>Findings</th><th></th></tr>
+      ${rows.map(([r, i]) => { const w = worstFinding(r); const nf = (r.findings || []).filter(x => x.severity !== "info").length; return `<tr data-row="${i}" style="cursor:pointer${r.is_bmc ? ";background:#15202c" : ""}">
+        <td>${r.is_bmc && !r.saved ? `<input type="checkbox" style="width:auto" data-pick="${i}">` : ""}</td>
+        <td class="mono" style="white-space:nowrap">${esc(r.ip)}</td><td>${esc(r.name || "")}</td>
+        <td>${r.is_bmc ? `<span class="badge ok">BMC</span> ` : ""}${esc(r.type || "")}</td><td>${esc(r.manufacturer || "")}</td><td class="muted">${esc(r.os || "")}</td>
+        <td class="mono" style="font-size:12px;white-space:nowrap">${esc(r.mac || "")}</td>
+        <td style="font-size:11px;max-width:260px">${r.ports.slice(0, 12).map(p => `<span class="badge" title="${esc((r.services || {})[p] || "")}">${p}</span>`).join(" ")}${r.ports.length > 12 ? ` +${r.ports.length - 12}` : ""}</td>
+        <td>${w ? `<span class="badge ${SEVC[w.severity]}" title="${esc(w.text)}">${nf} ${esc(w.severity)}</span>` : ""}</td>
+        <td style="white-space:nowrap">${r.saved ? `<span class="badge ok">Saved</span>` : r.is_bmc && can("admin") ? `<button data-add="${i}">Add</button>` : ""}</td></tr>`; }).join("")}</table>
+      ${rows.length ? "" : `<p class="muted">Nothing matches.</p>`}`;
+    $("#addrow").innerHTML = R.some(r => r.is_bmc && !r.saved) && can("admin") ? `<div class="row" style="margin-top:12px"><button id="addsel">Add ticked BMCs with one login…</button></div>` : "";
+    $("#rt").querySelectorAll("[data-row]").forEach(tr => tr.onclick = e => { if (e.target.closest("button,input")) return; hostModal(R[+tr.dataset.row], diagIp); });
+    $("#rt").querySelectorAll("[data-add]").forEach(b => b.onclick = () => { const r = R[+b.dataset.add]; openAddServer({host: r.ip, name: r.name || r.service_tag || r.ip, group_name: r.kind === "CMC" ? "Chassis" : ""}); });
+    const as = $("#addsel"); if (as) as.onclick = () => bulkAdd([...$("#rt").querySelectorAll("[data-pick]:checked")].map(c => R[+c.dataset.pick]));
+  };
+  $("#sq").oninput = e => { f.q = e.target.value; clearTimeout(window._fq); window._fq = setTimeout(draw, 200); };
+  $("#st").onchange = e => { f.type = e.target.value; draw(); };
+  $("#sb").onchange = e => { f.bmc = e.target.checked; draw(); };
+  $("#si").onchange = e => { f.issues = e.target.checked; draw(); };
+  draw();
+}
+
+function hostModal(r, diagIp) {
+  const kv = (k, v) => v == null || v === "" || (Array.isArray(v) && !v.length) ? "" : `<tr><td class="muted" style="width:170px">${esc(k)}</td><td>${esc(Array.isArray(v) ? v.join(", ") : v)}</td></tr>`;
+  const t = r.tls || {}, w = r.web || {}, sm = r.smb || {}, sn = r.snmp || {}, up = r.upnp || {}, md = r.mdns || {}, ic = r.ipmi_caps || {};
+  const webUrl = r.ports.includes(443) ? `https://${r.ip}/` : r.ports.includes(80) ? `http://${r.ip}/` : w.url;
+  const m = modal(`<div class="row"><h2 class="grow" style="margin:0">${esc(r.name || r.ip)}</h2>${webUrl ? `<a href="${esc(webUrl)}" target="_blank" rel="noopener noreferrer"><button>Open web page ↗</button></a>` : ""}<button data-x>Close</button></div>
+    <p class="muted">${esc(r.ip)} · ${esc(r.type || "Unknown device")}${r.manufacturer ? " · " + esc(r.manufacturer) : ""}${r.os ? " · " + esc(r.os) : ""}</p>
+    ${(r.findings || []).length ? `<h3>Findings</h3>${r.findings.map(x => `<div style="margin:3px 0"><span class="badge ${SEVC[x.severity]}">${esc(x.severity)}</span> ${esc(x.text)}</div>`).join("")}` : ""}
+    <h3>Identity</h3><table>${kv("Hostname (DNS)", r.hostname)}${kv("NetBIOS", [r.netbios, r.workgroup].filter(Boolean).join(" / "))}${kv("MAC", r.mac)}${kv("MAC vendor", r.vendor)}
+      ${kv("Product", r.product)}${kv("Service tag / serial", r.service_tag || up.serial)}${kv("mDNS names", md.names)}${kv("mDNS services", md.services)}</table>
+    <h3>Open ports</h3><div>${r.ports.map(p => `<span class="badge">${p}${(r.services || {})[p] ? " " + esc(r.services[p]) : ""}</span>`).join(" ") || "<span class='muted'>none found</span>"}${r.ipmi ? ` <span class="badge">IPMI (UDP 623)</span>` : ""}</div>
+    ${Object.keys(r.banners || {}).length ? `<h3>Service banners</h3><table>${Object.entries(r.banners).map(([p, b]) => kv(":" + p, b)).join("")}</table>` : ""}
+    ${w.url ? `<h3>Web</h3><table>${kv("URL", w.url)}${kv("Title", w.title)}${kv("Server", w.server)}${kv("Powered by", w.powered_by)}${kv("Redirects to", w.final_url)}${kv("HTTP status", w.status)}${kv("Error", w.error)}</table>` : ""}
+    ${t.cn || t.org ? `<h3>TLS certificate</h3><table>${kv("Subject", t.cn)}${kv("Organisation", [t.org, t.ou].filter(Boolean).join(" / "))}${kv("Issuer", t.issuer + (t.self_signed ? " (self-signed)" : ""))}
+      ${kv("Valid", t.not_before && `${t.not_before} → ${t.not_after}${t.days_left != null ? ` (${t.days_left} days left)` : ""}`)}${kv("Other names", t.sans)}${kv("Key / signature", [t.key, t.sig].filter(Boolean).join(" · "))}${kv("Protocol", [t.tls, t.cipher].filter(Boolean).join(" · "))}</table>` : ""}
+    ${sm.smb ? `<h3>Windows / SMB</h3><table>${kv("SMB", sm.smb)}${kv("OS", [sm.os, sm.os_build].filter(Boolean).join(" · build "))}${kv("Computer name", sm.netbios_name)}${kv("DNS name", sm.dns_name)}
+      ${kv("Domain", [sm.netbios_domain, sm.dns_domain].filter(Boolean).join(" / "))}${kv("Signing required", sm.signing_required == null ? null : sm.signing_required ? "yes" : "no")}</table>` : ""}
+    ${Object.keys(sn).length ? `<h3>SNMP</h3><table>${kv("Description", sn.descr)}${kv("Name", sn.name)}${kv("Location", sn.location)}${kv("Contact", sn.contact)}${kv("Uptime", sn.uptime)}${kv("Object ID", sn.object_id)}${kv("Community", sn.community)}</table>` : ""}
+    ${Object.keys(up).length ? `<h3>UPnP</h3><table>${kv("Name", up.friendly_name)}${kv("Manufacturer", up.manufacturer)}${kv("Model", [up.model, up.model_number].filter(Boolean).join(" "))}${kv("Serial", up.serial)}${kv("Device type", up.device_type)}</table>` : ""}
+    ${Object.keys(ic).length ? `<h3>IPMI</h3><table>${kv("Version", ic.ipmi2 ? "2.0" : "1.5")}${kv("Authentication", ic.auth)}${kv("Anonymous login", ic.anonymous ? "ENABLED" : "off")}${kv("Null usernames", ic.null_user ? "allowed" : "no")}</table>` : ""}
+    <div class="row" style="justify-content:flex-end;margin-top:14px">${r.is_bmc && !r.saved && can("admin") ? `<button class="primary" data-add>Add to Hub</button>` : ""}<button data-diag>Diagnose</button></div>`);
+  $("[data-x]", m).onclick = () => m.remove();
+  $("[data-diag]", m).onclick = () => { m.remove(); diagIp(r.ip); };
+  const ad = $("[data-add]", m); if (ad) ad.onclick = () => { m.remove(); openAddServer({host: r.ip, name: r.name || r.service_tag || r.ip}); };
+}
+
+async function renderScanHistory(box) {
+  const r = await api("GET", "/api/scans");
+  const L = r.scans;
+  box.innerHTML = `<div class="panel"><div class="row"><h2 class="grow" style="margin:0">Past scans</h2><button id="cmp">Compare the two ticked</button></div>
+    <p class="muted" style="font-size:13px">The last 100 scans are kept. Reports open in any browser and print cleanly.</p>
+    ${L.length ? `<table><tr><th></th><th>When</th><th>Networks</th><th>Profile</th><th>By</th><th>Devices</th><th>BMCs</th><th>Findings</th><th></th></tr>
+    ${L.map(x => { const F = x.summary?.findings || {}; return `<tr><td><input type="checkbox" class="cs" value="${x.id}" style="width:auto"></td>
+      <td style="white-space:nowrap">${new Date(x.started * 1000).toLocaleString()}${x.status === "running" ? ` <span class="badge">running</span>` : x.status === "error" ? ` <span class="badge warn">stopped</span>` : ""}</td>
+      <td class="mono" style="font-size:12px;max-width:360px">${esc(x.targets)}</td><td>${esc(x.profile)}</td><td>${esc(x.user || "")}</td>
+      <td>${x.summary?.hosts ?? ""}</td><td>${x.summary?.bmcs ?? ""}</td>
+      <td>${["high", "medium"].map(k => F[k] ? `<span class="badge ${SEVC[k]}">${F[k]} ${k}</span>` : "").join(" ")}</td>
+      <td style="white-space:nowrap"><button data-view="${x.id}">View</button><button data-e="${x.id}" data-f="html">HTML</button><button data-e="${x.id}" data-f="csv">CSV</button><button data-e="${x.id}" data-f="json">JSON</button>
+        ${can("admin") ? `<button class="danger" data-del="${x.id}">✕</button>` : ""}</td></tr>`; }).join("")}</table>` : `<p class="muted">No scans yet.</p>`}</div><div id="hv" style="margin-top:14px"></div>`;
+  box.querySelectorAll("[data-e]").forEach(b => b.onclick = () => downloadFile(`/api/scans/${b.dataset.e}/export?fmt=${b.dataset.f}`, `scan.${b.dataset.f}`));
+  box.querySelectorAll("[data-view]").forEach(b => b.onclick = () => { showScanResults($("#hv"), +b.dataset.view, ip => { sessionStorage.setItem("discview", "scan"); renderDiscover(); }); $("#hv").scrollIntoView({behavior: "smooth"}); });
+  box.querySelectorAll("[data-del]").forEach(b => b.onclick = async () => { if (!await confirmBox("Delete this scan and its results?", "Delete")) return;
+    try { await api("DELETE", `/api/scans/${b.dataset.del}`); renderScanHistory(box); } catch (e) { toast(e.message, 1); } });
+  $("#cmp").onclick = async () => {
+    const ids = [...box.querySelectorAll(".cs:checked")].map(c => c.value);
+    if (ids.length !== 2) return toast("Tick exactly two scans", 1);
+    let c; try { c = await api("GET", `/api/scans/compare/${ids[0]}/${ids[1]}`); } catch (e) { return toast(e.message, 1); }
+    const li = r => `<tr><td class="mono">${esc(r.ip)}</td><td>${esc(r.name || "")}</td><td>${esc(r.type || "")}</td><td class="mono" style="font-size:12px">${esc(r.mac || "")}</td><td style="font-size:11px">${r.ports.join(" ")}</td></tr>`;
+    $("#hv").innerHTML = `<div class="panel"><h2>What changed</h2><p class="muted">${new Date(c.older.started * 1000).toLocaleString()} → ${new Date(c.newer.started * 1000).toLocaleString()}</p>
+      <h3>New devices (${c.new.length})</h3>${c.new.length ? `<table>${c.new.map(li).join("")}</table>` : `<p class="muted">None</p>`}
+      <h3>Gone (${c.gone.length})</h3>${c.gone.length ? `<table>${c.gone.map(li).join("")}</table>` : `<p class="muted">None</p>`}
+      <h3>Changed (${c.changed.length})</h3>${c.changed.length ? `<table>${c.changed.map(x => `<tr><td class="mono">${esc(x.ip)}</td><td>${esc(x.name || "")}</td><td>${x.changes.map(esc).join("<br>")}</td></tr>`).join("")}</table>` : `<p class="muted">None</p>`}</div>`;
+  };
+}
 function bulkAdd(list) {
   if (!list.length) return toast("Tick some rows first", 1);
-  const m = modal(`<h2>Add ${list.length} iDRACs</h2><p class="muted">Uses the same login for all. Each is tested before saving.</p>
-    <label>Username</label><input id="bu" value="root"><label>Password</label><input id="bp" type="password">
+  const m = modal(`<h2>Add ${list.length} BMCs</h2><p class="muted">Uses the same login for all. Each is tested (Redfish, then IPMI) before saving.</p>
+    <label>Username</label><input id="bu" value=""><label>Password</label><input id="bp" type="password">
     <label>Group</label><input id="bg"><pre class="out" id="bo" hidden></pre>
     <div class="row" style="justify-content:flex-end;margin-top:14px"><button data-x>Close</button><button class="primary" data-go>Test & add</button></div>`);
   $("[data-x]", m).onclick = () => { m.remove(); route(); };
   $("[data-go]", m).onclick = async () => {
     const o = $("#bo", m); o.hidden = false; o.textContent = "";
     for (const r of list) {
-      const body = {host: r.ip, name: r.service_tag || r.ip, username: $("#bu", m).value, password: $("#bp", m).value, group_name: $("#bg", m).value, port: 443, ssh_port: 22, vnc_port: 5901, notes: ""};
+      const body = {host: r.ip, name: r.service_tag || r.name || r.ip, username: $("#bu", m).value, password: $("#bp", m).value, group_name: $("#bg", m).value, port: 443, ssh_port: 22, vnc_port: 5901, notes: "", protocol: "auto", ipmi_port: 623};
       const t = await api("POST", "/api/servers/test", body).catch(e => ({ok: false, error: e.message}));
       if (!t.ok) { o.textContent += `✗ ${r.ip}: ${t.error}\n`; continue; }
       body.name = t.service_tag ? `${t.model || ""} ${t.service_tag}`.trim() : r.ip;
