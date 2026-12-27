@@ -151,17 +151,47 @@ def admin_cli(a):
 
 
 def lock_down_data_folder():
-    """Windows: only SYSTEM and Administrators may read the data folder (database, key, logs)."""
-    if os.name != "nt":
+    """Windows: limit the data folder (database, key, logs) to SYSTEM and Administrators - carefully.
+    Grants first, then removes inherited access from the folder only, then checks the Hub can still read and
+    write its own files. If anything fails, the folder's normal permissions are put back."""
+    if os.name != "nt" or os.environ.get("IDRAC_HUB_NO_ACL"):
         return
     import subprocess
     data = os.environ.get("IDRAC_HUB_DATA", os.path.join(HERE, "data"))
     os.makedirs(data, exist_ok=True)
+    marker = os.path.join(data, ".acl-ok")
+    if os.path.exists(marker):
+        return
+
+    def icacls(*args):
+        return subprocess.run(["icacls", data, *args], capture_output=True, timeout=120,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).returncode == 0
+
+    def can_use():
+        try:
+            probe = os.path.join(data, ".acl-test")
+            with open(probe, "w") as f:
+                f.write("ok")
+            os.remove(probe)
+            db = os.path.join(data, "idrac_hub.db")
+            if os.path.exists(db):
+                with open(db, "rb+") as f:
+                    f.read(16)
+            return True
+        except OSError:
+            return False
     try:
-        subprocess.run(["icacls", data, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F",
-                        "*S-1-5-32-544:(OI)(CI)F", "/T", "/C", "/Q"], capture_output=True, timeout=60)
+        ok = (icacls("/grant", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "/T", "/C", "/Q")
+              and icacls("/inheritance:r", "/Q") and can_use())
+        if ok:
+            with open(marker, "w") as f:
+                f.write("data folder limited to SYSTEM and Administrators\n")
+            print("Data folder limited to SYSTEM and Administrators.", flush=True)
+            return
     except Exception as e:
-        print(f"Couldn't restrict the data folder's permissions: {e}", flush=True)
+        print(f"Couldn't restrict the data folder: {e}", flush=True)
+    icacls("/reset", "/T", "/C", "/Q")       # never leave the Hub unable to read its own files
+    print("Couldn't safely restrict the data folder's permissions - left them as they were.", flush=True)
 
 
 def main():
