@@ -51,7 +51,8 @@ with _lock:
     _conn.execute("PRAGMA journal_mode=WAL")
     _conn.execute("PRAGMA secure_delete=ON")       # deleted secrets are overwritten, not left in free pages
     scols = {r[1] for r in _conn.execute("PRAGMA table_info(servers)")}
-    for c, decl in (("vendor", "TEXT DEFAULT ''"), ("protocol", "TEXT DEFAULT 'auto'"), ("ipmi_port", "INTEGER DEFAULT 623")):
+    for c, decl in (("vendor", "TEXT DEFAULT ''"), ("protocol", "TEXT DEFAULT 'auto'"), ("ipmi_port", "INTEGER DEFAULT 623"),
+                    ("kind", "TEXT DEFAULT 'bmc'"), ("settings", "TEXT DEFAULT '{}'"), ("secrets_enc", "TEXT DEFAULT ''")):
         if c not in scols:
             _conn.execute(f"ALTER TABLE servers ADD COLUMN {c} {decl}")
     cols = {r[1] for r in _conn.execute("PRAGMA table_info(audit)")}

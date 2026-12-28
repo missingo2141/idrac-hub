@@ -187,33 +187,76 @@ function showRecovery(codes, then) {
 async function logout() { try { await api("POST", "/api/auth/logout"); } catch {} ME = null; location.hash = "#/login"; }
 
 // ------------------------------------------------------------------ add / edit server
+const KINDS = {bmc: "Server (BMC: iDRAC, iLO, XCC, Supermicro, IPMI…)", amt: "Intel vPro (AMT)", switch: "Switch (SNMP)",
+  router: "Router / firewall (SNMP)", unifi: "UniFi controller (UDM, Cloud Key, self-hosted)"};
 function serverForm(s = {}, prefill = {}) {
-  const v = {...{port: 443, username: "", ssh_port: 22, vnc_port: 5901, protocol: "auto", ipmi_port: 623}, ...s, ...prefill};
+  const v = {...{port: 443, username: "", ssh_port: 22, vnc_port: 5901, protocol: "auto", ipmi_port: 623, kind: "bmc"}, ...s, ...prefill};
+  const st = {...(s.settings || {}), ...(prefill.settings || {})};
+  const sel = (id, opts, cur) => `<select id="${id}">${opts.map(([k, l]) => `<option value="${esc(k)}" ${String(cur ?? "") === String(k) ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>`;
+  const secretPh = k => st[k + "_set"] ? "(saved - blank keeps it)" : "";
   return `
-    <label>Name</label><input id="f_name" value="${esc(v.name)}" placeholder="e.g. FX2 blade 1">
-    <div class="row"><div class="grow"><label>BMC IP / hostname <span class="muted">(iDRAC, iLO, XCC, IPMI…)</span></label><input id="f_host" value="${esc(v.host)}"></div>
-      <div style="width:90px"><label>HTTPS port</label><input id="f_port" type="number" value="${v.port}"></div></div>
-    <div class="row"><div class="grow"><label>Username</label><input id="f_user" value="${esc(v.username)}" autocomplete="off"></div>
+    <label>Type</label>${sel("f_kind", Object.entries(KINDS), v.kind)}
+    <label>Name</label><input id="f_name" value="${esc(v.name)}" placeholder="e.g. core switch, FX2 blade 1">
+    <div class="row"><div class="grow"><label id="l_host">Address</label><input id="f_host" value="${esc(v.host)}"></div>
+      <div style="width:90px" data-k="bmc unifi"><label>HTTPS port</label><input id="f_port" type="number" value="${v.port}"></div></div>
+    <div class="row" data-k="bmc amt unifi switch router"><div class="grow"><label id="l_user">Username</label><input id="f_user" value="${esc(v.username)}" autocomplete="off"></div>
       <div class="grow"><label>Password ${s.id ? '<span class="muted">(blank = keep)</span>' : ""}</label><input id="f_pw" type="password" autocomplete="new-password"></div></div>
-    <div class="row"><div class="grow"><label>Group</label><input id="f_group" value="${esc(v.group_name)}" placeholder="e.g. FX2s chassis"></div>
-      <div style="width:90px"><label>SSH port</label><input id="f_ssh" type="number" value="${v.ssh_port}"></div>
-      <div style="width:90px"><label>VNC port</label><input id="f_vnc" type="number" value="${v.vnc_port}"></div></div>
+    <p class="muted" style="font-size:12px" data-k="switch router">Username / password are only used for the SSH terminal (optional).</p>
+    <p class="muted" style="font-size:12px" data-k="unifi">Use a <b>local</b> admin on the controller (Settings › Admins &amp; Users › "Restrict to local access only") - Ubiquiti cloud/SSO logins can't use the API.</p>
+    <p class="muted" style="font-size:12px" data-k="amt">The AMT admin account (usually <span class="mono">admin</span>), set in MEBx / Intel EMA / MeshCommander. AMT must be provisioned with network access on.</p>
+    <div data-k="switch router">
+      <div class="row"><div style="width:110px"><label>SNMP version</label>${sel("f_snmpv", [["2c", "v2c"], ["3", "v3"], ["1", "v1"]], st.snmp_version || "2c")}</div>
+        <div style="width:90px"><label>SNMP port</label><input id="f_snmpp" type="number" value="${st.snmp_port || 161}"></div>
+        <div class="grow" data-v="1 2c"><label>Read community</label><input id="f_comm" type="password" placeholder="${secretPh("snmp_community") || "public"}" autocomplete="off"></div>
+        <div class="grow" data-v="1 2c"><label>Write community <span class="muted">(for port control)</span></label><input id="f_wcomm" type="password" placeholder="${secretPh("snmp_write_community") || "optional"}" autocomplete="off"></div></div>
+      <div class="row" data-v="3"><div class="grow"><label>SNMPv3 user</label><input id="f_v3u" value="${esc(st.snmp_user || "")}"></div>
+        <div style="width:110px"><label>Auth</label>${sel("f_v3ap", [["SHA", "SHA"], ["SHA256", "SHA-256"], ["SHA512", "SHA-512"], ["MD5", "MD5"], ["none", "none"]], st.snmp_auth_proto || "SHA")}</div>
+        <div class="grow"><label>Auth key</label><input id="f_v3ak" type="password" placeholder="${secretPh("snmp_auth_key")}" autocomplete="off"></div></div>
+      <div class="row" data-v="3"><div style="width:110px"><label>Privacy</label>${sel("f_v3pp", [["AES", "AES-128"], ["AES256", "AES-256"], ["DES", "DES"], ["none", "none"]], st.snmp_priv_proto || "AES")}</div>
+        <div class="grow"><label>Privacy key</label><input id="f_v3pk" type="password" placeholder="${secretPh("snmp_priv_key")}" autocomplete="off"></div></div></div>
+    <div class="row" data-k="unifi"><div class="grow"><label>Site</label><input id="f_site" value="${esc(st.unifi_site || "default")}"></div></div>
+    <div class="row" data-k="amt"><label style="display:flex;gap:6px;align-items:center;color:var(--text)"><input type="checkbox" id="f_amttls" style="width:auto" ${st.amt_tls ? "checked" : ""}> AMT uses TLS (port 16993)</label></div>
+    <div class="row"><div class="grow"><label>Group</label><input id="f_group" value="${esc(v.group_name)}" placeholder="e.g. Seven Hills"></div>
+      <div style="width:110px" data-k="bmc switch router"><label>Terminal</label>${sel("f_term", [["ssh", "SSH"], ["telnet", "Telnet"]], st.term || "ssh")}</div>
+      <div style="width:90px" data-k="bmc switch router"><label>SSH port</label><input id="f_ssh" type="number" value="${v.ssh_port}"></div>
+      <div style="width:90px" data-k="bmc"><label>VNC port</label><input id="f_vnc" type="number" value="${v.vnc_port}"></div></div>
     <label>Notes</label><input id="f_notes" value="${esc(v.notes)}">
-    <details style="margin-top:8px"><summary class="muted">Advanced</summary>
-      <div class="row"><div class="grow"><label>Talk to it with</label><select id="f_proto">
-        ${[["auto", "Automatic (Redfish, else IPMI)"], ["redfish", "Redfish only"], ["ipmi", "IPMI only (older BMCs)"]].map(([k, l]) => `<option value="${k}" ${v.protocol === k ? "selected" : ""}>${l}</option>`).join("")}</select></div>
+    <details style="margin-top:8px" data-k="bmc"><summary class="muted">Advanced</summary>
+      <div class="row"><div class="grow"><label>Talk to it with</label>${sel("f_proto", [["auto", "Automatic (Redfish, else IPMI)"], ["redfish", "Redfish only"], ["ipmi", "IPMI only (older BMCs)"]], v.protocol)}</div>
       <div style="width:100px"><label>IPMI port</label><input id="f_ipmi" type="number" value="${v.ipmi_port || 623}"></div></div>
       <p class="muted" style="font-size:12px">Default logins: Dell root/calvin · HPE Administrator/(tag on server) · Lenovo USERID/PASSW0RD · Supermicro ADMIN/(label on board).</p></details>`;
 }
-const readForm = m => ({name: $("#f_name", m).value.trim(), host: $("#f_host", m).value.trim(), port: +$("#f_port", m).value,
-  username: $("#f_user", m).value.trim(), password: $("#f_pw", m).value || null, group_name: $("#f_group", m).value.trim(),
-  notes: $("#f_notes", m).value, ssh_port: +$("#f_ssh", m).value, vnc_port: +$("#f_vnc", m).value,
-  protocol: $("#f_proto", m).value, ipmi_port: +$("#f_ipmi", m).value});
+function wireForm(m) {
+  const sync = () => {
+    const k = $("#f_kind", m).value, v = $("#f_snmpv", m).value;
+    m.querySelectorAll("[data-k]").forEach(el => el.hidden = !el.dataset.k.split(" ").includes(k));
+    m.querySelectorAll("[data-v]").forEach(el => el.hidden = !el.dataset.v.split(" ").includes(v) || !["switch", "router"].includes(k));
+    $("#l_host", m).textContent = {bmc: "BMC IP / hostname", amt: "PC's IP / hostname", unifi: "Controller IP / hostname", switch: "Switch IP / hostname", router: "Router IP / hostname"}[k];
+    if (k === "unifi" && !$("#f_port", m).dataset.touched) $("#f_port", m).value = $("#f_port", m).value === "443" || $("#f_port", m).value === "8443" ? $("#f_port", m).value : "443";
+  };
+  $("#f_kind", m).onchange = sync; $("#f_snmpv", m).onchange = sync; $("#f_port", m).oninput = e => e.target.dataset.touched = 1;
+  sync();
+}
+const readForm = m => {
+  const k = $("#f_kind", m).value;
+  const settings = {term: $("#f_term", m).value};
+  if (k === "switch" || k === "router") Object.assign(settings, {snmp_version: $("#f_snmpv", m).value, snmp_port: +$("#f_snmpp", m).value,
+    snmp_community: $("#f_comm", m).value || null, snmp_write_community: $("#f_wcomm", m).value || null,
+    snmp_user: $("#f_v3u", m).value.trim(), snmp_auth_proto: $("#f_v3ap", m).value, snmp_auth_key: $("#f_v3ak", m).value || null,
+    snmp_priv_proto: $("#f_v3pp", m).value, snmp_priv_key: $("#f_v3pk", m).value || null});
+  if (k === "unifi") settings.unifi_site = $("#f_site", m).value.trim() || "default";
+  if (k === "amt") settings.amt_tls = $("#f_amttls", m).checked;
+  return {kind: k, settings, name: $("#f_name", m).value.trim(), host: $("#f_host", m).value.trim(), port: +$("#f_port", m).value,
+    username: $("#f_user", m).value.trim(), password: $("#f_pw", m).value || null, group_name: $("#f_group", m).value.trim(),
+    notes: $("#f_notes", m).value, ssh_port: +$("#f_ssh", m).value, vnc_port: +$("#f_vnc", m).value,
+    protocol: $("#f_proto", m).value, ipmi_port: +$("#f_ipmi", m).value};
+};
 
 function openAddServer(prefill = {}) {
-  const m = modal(`<h2>Add server</h2>${serverForm({}, prefill)}
+  const m = modal(`<h2>Add device</h2>${serverForm({}, prefill)}
     <div id="testres" class="muted" style="margin-top:10px"></div>
-    <div class="row" style="justify-content:flex-end;margin-top:14px"><button data-x>Cancel</button><button data-test>Test login</button><button class="primary" data-save>Save</button></div>`);
+    <div class="row" style="justify-content:flex-end;margin-top:14px"><button data-x>Cancel</button><button data-test>Test</button><button class="primary" data-save>Save</button></div>`);
+  wireForm(m);
   $("[data-x]", m).onclick = () => m.remove();
   $("[data-test]", m).onclick = async () => {
     $("#testres", m).textContent = "Testing… (runs full diagnostics if it fails, up to ~30 s)";
@@ -243,24 +286,25 @@ async function renderDash() {
       const af = $("#addfirst"); if (af) af.onclick = () => openAddServer();
       return;
     }
-    const online = S.filter(s => s.ok).length, on = S.filter(s => s.power_state === "On").length;
+    const online = S.filter(s => s.ok).length, hosts = S.filter(s => s.kind === "bmc" || s.kind === "amt"),
+      on = hosts.filter(s => s.power_state === "On" || /^On/.test((s.net || {}).power_detail || "")).length;
     const crit = S.reduce((n, s) => n + s.issues.filter(i => sevClass(i.severity) === "crit").length, 0);
     const warn = S.reduce((n, s) => n + s.issues.filter(i => sevClass(i.severity) === "warn").length, 0);
-    const watts = S.reduce((n, s) => n + (s.watts || 0), 0);
-    const hottest = Math.max(...S.map(s => s.cpu_temp ?? -1));
+    const watts = S.filter(s => s.kind === "bmc").reduce((n, s) => n + (s.watts || 0), 0);
+    const hottest = Math.max(...S.filter(s => s.kind === "bmc").map(s => s.cpu_temp ?? -1));
     const allIssues = S.flatMap(s => s.issues.map(i => ({...i, name: s.server.name, id: s.server.id})));
     const groups = {};
     S.forEach(s => (groups[s.server.group_name || ""] ||= []).push(s));
     app.innerHTML = `
       <div class="tiles">
-        <div class="tile"><div class="v">${online}/${S.length}</div><div class="k">servers reachable</div></div>
-        <div class="tile"><div class="v">${on}</div><div class="k">Hosts powered on</div></div>
+        <div class="tile"><div class="v">${online}/${S.length}</div><div class="k">devices reachable</div></div>
+        <div class="tile"><div class="v">${hosts.length ? on + "/" + hosts.length : "—"}</div><div class="k">Hosts powered on</div></div>
         <div class="tile"><div class="v" style="color:${crit ? "var(--crit)" : "inherit"}">${crit}</div><div class="k">Critical issues</div></div>
         <div class="tile"><div class="v" style="color:${warn ? "var(--warn)" : "inherit"}">${warn}</div><div class="k">Warnings</div></div>
         <div class="tile"><div class="v" style="color:${tempColor(hottest)}">${hottest >= 0 ? hottest + "°C" : "—"}</div><div class="k">Hottest CPU</div></div>
         <div class="tile"><div class="v">${watts ? watts.toLocaleString() + " W" : "—"}</div><div class="k">Total power draw</div></div>
       </div>
-      ${allIssues.length ? `<div class="panel" style="margin-bottom:16px"><h2>Issues across all servers</h2>
+      ${allIssues.length ? `<div class="panel" style="margin-bottom:16px"><h2>Issues across all devices</h2>
         ${allIssues.slice(0, 12).map(i => `<div class="issue ${sevClass(i.severity)}"><span class="i">${sevClass(i.severity) === "crit" ? "✖" : "▲"}</span>
           <a href="#/server/${i.id}">${esc(i.name)}</a><span>— ${esc(i.text)}</span></div>`).join("")}
         ${allIssues.length > 12 ? `<div class="muted">+${allIssues.length - 12} more</div>` : ""}</div>` : ""}
@@ -283,6 +327,7 @@ async function renderDash() {
   if (mine === gen) timer = every(draw, 10000);
 }
 function card(s) {
+  if (s.kind && s.kind !== "bmc") return devCard(s);
   const sev = s.issues.some(i => sevClass(i.severity) === "crit") ? "crit" : s.issues.length ? "warn" : "";
   const fanAvg = s.fans.length ? Math.round(s.fans.reduce((n, f) => n + (f.reading || 0), 0) / s.fans.length) : null;
   const fanUnit = s.fans[0]?.units === "%" ? "%" : "";
@@ -340,12 +385,13 @@ function drawBulk() {
 // ------------------------------------------------------------------ server detail
 const TABS = [["overview", "Overview"], ["console", "Console"], ["hardware", "Hardware"], ["storage", "Storage / RAID"],
   ["network", "Network"], ["firmware", "Firmware"], ["fans", "Fans & thermal"], ["power", "Power & boot"],
-  ["cli", "Command line"], ["logs", "Logs"], ["edit", "Settings"]];
+  ["cli", "Command line"], ["terminal", "Terminal"], ["logs", "Logs"], ["edit", "Settings"]];
 
 async function renderServer(id, tab) {
   const mine = gen;
   let d; try { d = await api("GET", `/api/servers/${id}`); } catch (e) { app.innerHTML = esc(e.message); return; }
   if (mine !== gen) return;
+  if (d.server.kind && d.server.kind !== "bmc") return renderDevice(id, tab, d);
   const s = d.server, st = d.status || {}, x = Object.assign({}, st.data || {});
   if (!x.idrac_fw && d.idrac_fw) x.idrac_fw = d.idrac_fw;   // live status not in yet (Hub just restarted)
   app.innerHTML = `
@@ -358,12 +404,12 @@ async function renderServer(id, tab) {
       <span class="grow"></span><span class="muted">updated ${ago(st.updated)}</span><button id="rf">Refresh</button>
       <a href="https://${esc(s.host)}${s.port !== 443 ? ":" + s.port : ""}/" target="_blank" rel="noopener"><button>${esc(d.bmc_name || "BMC")} web UI ↗</button></a></div>
     ${x.note ? `<div class="callout info">${esc(x.note)}</div>` : ""}
-    <div class="tabs">${TABS.filter(([k]) => !(k === "edit" && !can("admin")) && !(k === "cli" && !can("operator"))).map(([k, l]) => `<a href="#/server/${id}/${k}" class="${k === tab ? "active" : ""}">${l}</a>`).join("")}</div>
+    <div class="tabs">${TABS.filter(([k]) => !((k === "edit" || k === "terminal") && !can("admin")) && !(k === "cli" && !can("operator"))).map(([k, l]) => `<a href="#/server/${id}/${k}" class="${k === tab ? "active" : ""}">${l}</a>`).join("")}</div>
     <div id="tab"></div>`;
   $("#rf").onclick = async () => { $("#rf").disabled = true; await api("POST", `/api/servers/${id}/refresh`).catch(e => toast(e.message, 1)); route(); };
   const T = $("#tab");
   ({overview: tabOverview, console: tabConsole, hardware: tabHardware, storage: tabStorage, network: tabNetwork,
-    firmware: tabFirmware, fans: tabFans, power: tabPower, cli: tabCli, logs: tabLogs, edit: tabEdit})[tab]?.(T, id, s, st, x, d);
+    firmware: tabFirmware, fans: tabFans, power: tabPower, cli: tabCli, logs: tabLogs, terminal: tabTerminal, edit: tabEdit})[tab]?.(T, id, s, st, x, d);
   if (tab === "overview") timer = every(async () => {
     const d2 = await api("GET", `/api/servers/${id}`).catch(() => null);
     if (d2 && location.hash.startsWith(`#/server/${id}`) && (location.hash.endsWith("overview") || location.hash.split("/").length === 3))
@@ -843,12 +889,194 @@ async function tabLogs(T, id) {
 
 // ---- edit
 function tabEdit(T, id, s) {
-  T.innerHTML = `<div class="panel" style="max-width:560px">${serverForm(s)}
+  T.innerHTML = `<div class="panel" style="max-width:620px">${serverForm(s)}
     <div class="row" style="margin-top:14px"><button class="primary" id="sv">Save</button><button id="dg">Run diagnostics</button><span class="grow"></span><button class="danger" id="del">Remove from Hub</button></div><div id="dgo"></div></div>`;
+  wireForm(T);
   $("#dg").onclick = () => runDiag($("#dgo"), {host: s.host, server_id: id});
   $("#sv").onclick = async () => { try { await api("PUT", `/api/servers/${id}`, readForm(T)); toast("Saved"); route(); } catch (e) { toast(e.message, 1); } };
-  $("#del").onclick = async () => { if (!await confirmBox(`Remove ${esc(s.name)} and its saved login from the Hub? (Doesn't change the iDRAC.)`, "Remove")) return;
+  $("#del").onclick = async () => { if (!await confirmBox(`Remove ${esc(s.name)} and its saved login from the Hub? (Doesn't change the device.)`, "Remove")) return;
     await api("DELETE", `/api/servers/${id}`); location.hash = "#/"; };
+}
+
+// ------------------------------------------------------------------ terminal
+async function hubTerminal(id, proto, name, win, extra = {}) {
+  let t; try { t = await api("POST", `/api/servers/${id}/terminal`, {proto, ...extra}); } catch (e) { toast(e.message, 1); return; }
+  const frag = new URLSearchParams({ticket: t.ticket, proto, name: name || ""});
+  if (win && !win.closed && win.hubConnect) { win.hubConnect(t.ticket); win.focus(); return; }
+  window.open(`/terminal/${id}#${frag}`, `term${id}${proto}`, "width=1000,height=640");
+}
+window.hubTerminal = hubTerminal;
+function tabTerminal(T, id, s) {
+  const st = s.settings || {};
+  T.innerHTML = `<div class="panel" style="max-width:640px"><h2>Terminal</h2>
+    <p class="muted">Opens an SSH or Telnet session to <span class="mono">${esc(s.host)}</span> in a new window. Admins only; asks you to confirm your password and 2FA code.
+      Sessions are recorded in Activity (start, end, who), not what's typed.</p>
+    <div class="row"><div style="width:120px"><label>Protocol</label><select id="tp"><option value="ssh">SSH</option><option value="telnet">Telnet</option></select></div>
+      <div style="width:100px"><label>Port</label><input id="tport" type="number"></div>
+      <div class="grow" id="tuw"><label>Log in as <span class="muted">(blank = saved login)</span></label><input id="tu" placeholder="${esc(s.username || "")}" autocomplete="off"></div>
+      <div class="grow" id="tpw"><label>Password <span class="muted">(blank = saved)</span></label><input id="tpass" type="password" autocomplete="new-password"></div></div>
+    <p id="twarn" class="callout" hidden style="margin-top:10px">Telnet is unencrypted: anything you type, including passwords, crosses the network in the clear. Prefer SSH where the device supports it.</p>
+    <div class="row" style="margin-top:12px"><button class="primary" id="topen">Open terminal</button></div></div>`;
+  $("#tp").value = st.term || "ssh";
+  const sync = () => { const tel = $("#tp").value === "telnet"; $("#tport").value = tel ? (st.term === "telnet" && st.term_port ? st.term_port : 23) : s.ssh_port || 22;
+    $("#tuw").hidden = $("#tpw").hidden = tel; $("#twarn").hidden = !tel; };
+  $("#tp").onchange = sync; sync();
+  $("#topen").onclick = () => hubTerminal(id, $("#tp").value, s.name, null, {port: +$("#tport").value || null,
+    username: $("#tu").value.trim() || null, password: $("#tpass").value || null});
+}
+
+// ------------------------------------------------------------------ switches, routers, UniFi, vPro
+const fmtBps = b => b == null ? "—" : b >= 1e9 ? (b / 1e9).toFixed(2) + " Gb/s" : b >= 1e6 ? (b / 1e6).toFixed(1) + " Mb/s" : b >= 1e3 ? (b / 1e3).toFixed(0) + " kb/s" : b + " b/s";
+const fmtSpeed = b => !b ? "" : b >= 1e9 ? (b / 1e9) + "G" : (b / 1e6) + "M";
+const fmtUp = sec => sec == null ? "—" : sec > 86400 ? Math.floor(sec / 86400) + "d " + Math.floor(sec % 86400 / 3600) + "h" : Math.floor(sec / 3600) + "h " + Math.floor(sec % 3600 / 60) + "m";
+const KICON = {switch: "Switch", router: "Router", unifi: "UniFi", amt: "vPro", bmc: "server"};
+function devCard(s) {
+  const n = s.net || {}, k = s.kind;
+  const sev = s.issues.some(i => sevClass(i.severity) === "crit") ? "crit" : s.issues.some(i => sevClass(i.severity) === "warn") ? "warn" : "";
+  const stat = (k_, v) => `<div class="stat"><div class="k">${k_}</div><div class="v">${v ?? "—"}</div></div>`;
+  const stats = k === "amt" ? [stat("Power", esc(n.power_detail || s.power_state || "—")), stat("AMT", esc(n.amt_version || "—"))] :
+    k === "unifi" ? [stat("Devices", n.total != null ? `${n.online}/${n.total}` : null), stat("Clients", n.clients), stat("WAN", n.wan ? esc(n.wan.status || "—") : null),
+      stat("PoE", n.poe_used_w != null ? Math.round(n.poe_used_w) + "W" : null)] :
+    [stat("Ports up", n.ports_total != null ? `${n.ports_up}/${n.ports_total}` : null), stat("Traffic", n.throughput_bps != null ? fmtBps(n.throughput_bps) : null),
+      stat(n.poe_used_w != null ? "PoE" : "CPU", n.poe_used_w != null ? Math.round(n.poe_used_w) + "W" : n.cpu != null ? n.cpu + "%" : null), stat("Uptime", fmtUp(n.uptime_s))];
+  return `<div class="card ${sev}" data-id="${s.server.id}">
+    <div class="top"><span class="dot ${s.ok ? "on" : ""}"></span><span class="name">${esc(s.server.name)}</span><span class="badge" style="margin-left:auto">${KICON[k] || k}</span></div>
+    <div class="sub">${esc(s.model || n.sys_name || "")} · <span class="mono">${esc(s.server.host)}</span></div>
+    ${s.ok === false ? `<span class="badge crit">Unreachable</span>` : s.ok == null ? `<span class="badge">Polling…</span>` : `<span class="badge ${sevClass(s.health)}">${esc(s.health || "OK")}</span>`}
+    <div class="stats" style="margin-top:10px">${stats.join("")}</div>
+    ${s.issues.length ? `<div class="issues">${s.issues.slice(0, 3).map(i => `<div class="issue ${sevClass(i.severity)}"><span class="i">${sevClass(i.severity) === "crit" ? "✖" : "▲"}</span><span>${esc(i.text)}</span></div>`).join("")}
+      ${s.issues.length > 3 ? `<div class="muted">+${s.issues.length - 3} more</div>` : ""}</div>` : ""}</div>`;
+}
+const DTABS = {switch: [["overview", "Overview"], ["ports", "Ports"], ["vlans", "VLANs"], ["lldp", "Neighbours"], ["macs", "MAC table"], ["terminal", "Terminal"], ["edit", "Edit"]],
+  router: [["overview", "Overview"], ["ports", "Interfaces"], ["ips", "IP addresses"], ["routes", "Routes"], ["arp", "ARP"], ["terminal", "Terminal"], ["edit", "Edit"]],
+  unifi: [["overview", "Overview"], ["devices", "Devices & ports"], ["edit", "Edit"]],
+  amt: [["overview", "Overview"], ["log", "Event log"], ["edit", "Edit"]]};
+async function devAct(id, action, params, confirmText) {
+  if (confirmText && !await confirmBox(confirmText, "Yes, do it")) return false;
+  try { const r = await api("POST", `/api/servers/${id}/device-action`, {action, params}); toast(r.message || "Done"); return true; }
+  catch (e) { toast(e.message, 1); return false; }
+}
+function renderDevice(id, tab, d) {
+  const s = d.server, st = d.status || {}, x = st.data || {}, k = s.kind;
+  const tabs = DTABS[k].filter(([t]) => !((t === "edit" || t === "terminal") && !can("admin")));
+  if (!tabs.some(([t]) => t === tab)) tab = "overview";
+  const web = k === "amt" ? `http${(s.settings || {}).amt_tls ? "s" : ""}://${s.host}:${(s.settings || {}).amt_tls ? 16993 : 16992}/` : `https://${s.host}${s.port !== 443 ? ":" + s.port : ""}/`;
+  app.innerHTML = `<div class="row"><a href="#/">← Dashboard</a></div>
+    <div class="row" style="margin-top:10px"><span class="dot ${st.ok ? "on" : ""}"></span><h1 style="margin:0">${esc(s.name)}</h1><span class="badge">${KICON[k]}</span>
+      ${st.ok === false ? `<span class="badge crit">Unreachable</span>` : `<span class="badge ${sevClass(x.health)}">${esc(x.health || "…")}</span>`}
+      <span class="muted">${esc(x.model || x.sys_name || "")} · <span class="mono">${esc(s.host)}</span></span><span class="grow"></span>
+      <span class="muted">updated ${ago(st.updated)}</span><button id="rf">Refresh</button>
+      <a href="${esc(web)}" target="_blank" rel="noopener"><button>Web UI ↗</button></a>
+      ${can("admin") && (k === "switch" || k === "router") ? `<button id="qterm">${((s.settings || {}).term || "ssh").toUpperCase()} terminal</button>` : ""}</div>
+    <div class="tabs">${tabs.map(([t, l]) => `<a href="#/server/${id}/${t}" class="${t === tab ? "active" : ""}">${l}</a>`).join("")}</div><div id="tab"></div>`;
+  $("#rf").onclick = async () => { await api("POST", `/api/servers/${id}/refresh`).catch(() => {}); route(); };
+  const qt = $("#qterm"); if (qt) qt.onclick = () => hubTerminal(id, (s.settings || {}).term || "ssh", s.name);
+  const T = $("#tab");
+  if (tab === "edit") return tabEdit(T, id, s);
+  if (tab === "terminal") return tabTerminal(T, id, s);
+  if (!st.ok && tab === "overview") { T.innerHTML = `<div class="panel">${st.error ? `<div class="callout">${esc(st.error)}</div>` : `<p class="muted">Waiting for first poll…</p>`}
+    ${k === "switch" || k === "router" ? `<p class="muted">Check SNMP is enabled on the device, the version and community / v3 user match, and UDP 161 is allowed from the Hub.</p>` : ""}</div>`; return; }
+  const kv = rows => `<table>${rows.filter(r => r[1] != null && r[1] !== "").map(([a, b]) => `<tr><td class="muted" style="width:180px">${esc(a)}</td><td>${esc(b)}</td></tr>`).join("")}</table>`;
+  const issues = (st.issues || []).length ? `<div class="panel"><h2>Issues</h2>${st.issues.map(i => `<div class="issue ${sevClass(i.severity)}"><span class="i">▲</span><span>${esc(i.text)}</span></div>`).join("")}</div>` : "";
+  if (k === "switch" || k === "router") {
+    if (tab === "overview") {
+      T.innerHTML = `<div class="cols"><div class="panel"><h2>Device</h2>${kv([["Name", x.sys_name], ["Description", x.descr], ["Location", x.location], ["Contact", x.contact],
+        ["Uptime", fmtUp(x.uptime_s)], ["CPU", x.cpu != null ? x.cpu + "%" : null], ["Memory", x.mem != null ? x.mem + "%" : null],
+        ["Ports up", `${x.ports_up}/${x.ports_total}`], ["Traffic now", fmtBps(x.throughput_bps)],
+        ["PoE", x.poe_used_w != null ? `${x.poe_used_w} W used${x.poe_budget_w ? " of " + x.poe_budget_w + " W" : ""}` : null]])}
+        ${(x.temps || []).length ? `<h3>Temperatures</h3>${kv(x.temps.map(t => [t.name, t.c + "°C"]))}` : ""}</div>${issues}</div>`;
+    } else if (tab === "ports") drawPorts(T, id, s, x, k);
+    else netTable(T, id, tab);
+  } else if (k === "unifi") {
+    if (tab === "overview") {
+      const w = x.wan || {};
+      T.innerHTML = `<div class="cols"><div class="panel"><h2>Site "${esc(x.site)}"</h2>${kv([["Devices online", `${x.online}/${x.total}`], ["Clients", x.clients], ["Guests", x.guests],
+        ["Switch ports up", `${x.ports_up}/${x.ports_total}`], ["PoE in use", x.poe_used_w != null ? x.poe_used_w + " W" : null]])}</div>
+        <div class="panel"><h2>Internet</h2>${kv([["WAN", w.status], ["WAN IP", w.ip], ["ISP", w.isp], ["Gateway", w.gateway], ["Latency", w.latency_ms != null ? w.latency_ms + " ms" : null],
+          ["Traffic now", w.rx_bps != null ? `↓ ${fmtBps(w.rx_bps)} · ↑ ${fmtBps(w.tx_bps)}` : null], ["Last speed test", w.down_bps ? `↓ ${fmtBps(w.down_bps)} · ↑ ${fmtBps(w.up_bps)}` : null]])}</div>
+        ${issues}</div>`;
+    } else drawUnifi(T, id, x);
+  } else if (k === "amt") {
+    if (tab === "overview") {
+      T.innerHTML = `<div class="cols"><div class="panel"><h2>Power: ${esc(x.power_detail || x.power_state)}</h2>
+          <div class="row">${[["on", "Power on"], ["graceful_off", "Shut down (graceful)"], ["graceful_reset", "Restart (graceful)"], ["off", "Power off"], ["reset", "Reset"], ["cycle", "Power cycle"]]
+            .map(([a, l]) => `<button data-pw="${a}" ${!can("operator") ? "disabled" : ""}>${l}</button>`).join("")}</div>
+          <p class="muted" style="font-size:12px">Graceful options need Intel's AMT service / LMS running in the OS; otherwise use Power off / Reset.</p>
+          <h3>System</h3>${kv([["Model", x.model], ["Serial", x.serial], ["BIOS", x.bios], ["Host name", x.hostname], ["AMT version", x.amt_version],
+            ["Memory", x.mem_gib ? x.mem_gib + " GB" : null], ["CPU", (x.cpus || []).join(", ")]])}</div>
+        <div class="panel"><h2>Memory</h2>${(x.memory || []).length ? `<table><tr><th>Slot</th><th>Size</th><th>Speed</th><th>Part</th></tr>${x.memory.map(m => `<tr><td>${esc(m.slot)}</td><td>${esc(m.size)}</td><td>${esc(m.speed || "")}</td><td class="mono">${esc(m.part || "")}</td></tr>`).join("")}</table>` : `<p class="muted">—</p>`}
+          <h2>Network</h2>${(x.nics || []).length ? `<table>${x.nics.map(n => `<tr><td>${esc(n.name || "")}</td><td class="mono">${esc(n.mac || "")}</td><td class="mono">${esc(n.ip || "")}</td><td>${esc(n.link)}${n.dhcp ? " · DHCP" : ""}</td></tr>`).join("")}</table>` : ""}</div>
+        <div class="panel"><h2>Remote control</h2><p>Use the AMT web UI, or MeshCommander / Intel EMA for the remote screen (AMT KVM).</p>
+          <a href="${esc(web)}" target="_blank" rel="noopener"><button>Open AMT web UI ↗</button></a></div></div>`;
+      T.querySelectorAll("[data-pw]").forEach(b => b.onclick = async () => {
+        const a = b.dataset.pw; if (await devAct(id, "power", {state: a}, a === "on" ? null : `${b.textContent} ${esc(s.name)}?`)) setTimeout(route, 4000); });
+    } else {
+      T.innerHTML = `<div class="panel"><p class="muted">Loading…</p></div>`;
+      api("GET", `/api/servers/${id}/amt/log`).then(r => { T.innerHTML = `<div class="panel"><table><tr><th>Time (UTC)</th><th>Severity</th><th>Event</th></tr>
+        ${r.entries.map(e => `<tr><td class="mono" style="white-space:nowrap">${esc(e.created)}</td><td><span class="badge ${sevClass(e.severity)}">${esc(e.severity)}</span></td><td>${esc(e.message)}</td></tr>`).join("")}</table>${r.entries.length ? "" : `<p class="muted">Empty.</p>`}</div>`; })
+        .catch(e => { T.innerHTML = `<div class="callout">${esc(e.message)}</div>`; });
+    }
+  }
+  if (tab === "overview" || tab === "ports" || tab === "devices") timer = every(async () => {
+    if (document.querySelector(".modal-bg")) return;
+    const d2 = await api("GET", `/api/servers/${id}`).catch(() => null);
+    if (d2 && location.hash.startsWith(`#/server/${id}`) && !document.activeElement?.matches("input,select")) renderDevice(id, tab, d2);
+  }, 15000);
+}
+function drawPorts(T, id, s, x, k) {
+  const phys = JSON.parse(localStorage.getItem("allports") || "0") ? x.ports : x.ports.filter(p => p.physical || k === "router");
+  T.innerHTML = `<div class="panel"><div class="row"><span class="grow muted">${x.ports_up}/${x.ports_total} up · rates update every poll (30 s)</span>
+      <label style="margin:0;display:flex;gap:6px;align-items:center;color:var(--text)"><input type="checkbox" id="allp" style="width:auto" ${phys === x.ports ? "checked" : ""}> Show virtual interfaces</label></div>
+    <div style="overflow-x:auto"><table><tr><th>Port</th><th>Description</th><th>Status</th><th>Speed</th><th>In</th><th>Out</th><th>Errors</th><th>PoE</th><th></th></tr>
+    ${phys.map(p => `<tr><td class="mono">${esc(p.name)}</td><td>${esc(p.alias || (p.descr !== p.name ? p.descr : ""))}</td>
+      <td>${p.admin === "down" ? `<span class="badge">disabled</span>` : `<span class="badge ${p.oper === "up" ? "ok" : ""}">${esc(p.oper)}</span>`}</td>
+      <td>${p.oper === "up" ? fmtSpeed(p.speed) : ""}</td><td>${p.oper === "up" ? fmtBps(p.in_bps) : ""}</td><td>${p.oper === "up" ? fmtBps(p.out_bps) : ""}</td>
+      <td>${(p.in_errors || 0) + (p.out_errors || 0) || ""}</td>
+      <td>${p.poe ? `<span class="badge ${p.poe.status === "delivering" ? "ok" : p.poe.status?.includes("fault") ? "crit" : ""}">${esc(p.poe.status)}${p.poe.class != null && p.poe.status === "delivering" ? " · class " + p.poe.class : ""}</span>` : ""}</td>
+      <td style="white-space:nowrap">${can("operator") ? `${p.admin === "down" ? `<button data-pe="${p.index}">Enable</button>` : `<button data-pd="${p.index}" data-n="${esc(p.name)}">Disable</button>`}
+        ${p.poe ? `<button data-pc="${esc(p.poe.key)}" data-n="${esc(p.name)}">PoE cycle</button>` : ""}` : ""}</td></tr>`).join("")}</table></div>
+    <p class="muted" style="font-size:12px">Port and PoE control need write access: a write community (v1/v2c) or an SNMPv3 user with write permission. Disabling asks you to confirm it's you - don't disable the port the Hub reaches the switch through.</p></div>`;
+  $("#allp").onchange = e => { localStorage.setItem("allports", e.target.checked ? "1" : "0"); drawPorts(T, id, s, x, k); };
+  T.querySelectorAll("[data-pe]").forEach(b => b.onclick = async () => { if (await devAct(id, "port_enable", {index: +b.dataset.pe})) setTimeout(route, 2000); });
+  T.querySelectorAll("[data-pd]").forEach(b => b.onclick = async () => { if (await devAct(id, "port_disable", {index: +b.dataset.pd}, `Disable port ${esc(b.dataset.n)}? Anything plugged into it loses its connection.`)) setTimeout(route, 2000); });
+  T.querySelectorAll("[data-pc]").forEach(b => b.onclick = () => devAct(id, "poe_cycle", {key: b.dataset.pc}, `Cut power to the device on ${esc(b.dataset.n)} for 5 seconds?`));
+}
+async function netTable(T, id, what) {
+  T.innerHTML = `<div class="panel"><p class="muted">Reading from the device…</p></div>`;
+  let r; try { r = await api("GET", `/api/servers/${id}/net/${what}`); } catch (e) { T.innerHTML = `<div class="callout">${esc(e.message)}</div>`; return; }
+  const tbl = (rows, cols) => rows.length ? `<input id="nf" placeholder="Filter…" style="max-width:320px;margin-bottom:8px"><table id="nt"><tr>${cols.map(c => `<th>${esc(c[1])}</th>`).join("")}</tr>
+    ${rows.map(x => `<tr>${cols.map(c => `<td class="${c[2] || ""}">${esc(Array.isArray(x[c[0]]) ? x[c[0]].join(", ") : x[c[0]] ?? "")}</td>`).join("")}</tr>`).join("")}</table>` : `<p class="muted">Nothing reported (the device may not support this MIB).</p>`;
+  const spec = {vlans: [r.vlans, [["id", "VLAN"], ["name", "Name"], ["untagged_ports", "Untagged / native ports"]]],
+    lldp: [r.neighbors, [["local", "Local port"], ["sys_name", "Neighbour"], ["port_id", "Their port"], ["port_desc", "Port description"], ["chassis", "Chassis ID", "mono"], ["sys_desc", "Description"]]],
+    macs: [r.macs, [["mac", "MAC", "mono"], ["vlan", "VLAN"], ["port", "Port"]]],
+    routes: [r.routes, [["dest", "Destination", "mono"], ["mask", "Mask", "mono"], ["next_hop", "Next hop", "mono"], ["interface", "Interface"], ["proto", "Source"]]],
+    arp: [r.arp, [["ip", "IP", "mono"], ["mac", "MAC", "mono"], ["interface", "Interface"]]],
+    ips: [r.ips, [["ip", "IP", "mono"], ["mask", "Mask", "mono"], ["interface", "Interface"]]]}[what];
+  T.innerHTML = `<div class="panel"><p class="muted">${spec[0].length} entr${spec[0].length === 1 ? "y" : "ies"}</p>${tbl(spec[0], spec[1])}</div>`;
+  const f = $("#nf"); if (f) f.oninput = () => { const q = f.value.toLowerCase(); $("#nt").querySelectorAll("tr").forEach((tr, i) => { if (i) tr.hidden = q && !tr.textContent.toLowerCase().includes(q); }); };
+}
+function drawUnifi(T, id, x) {
+  const devs = x.devices || [];
+  T.innerHTML = devs.map((d, di) => `<div class="panel" style="margin-bottom:12px"><div class="row"><span class="dot ${d.online ? "on" : ""}"></span>
+      <h2 style="margin:0">${esc(d.name)}</h2><span class="badge">${esc(d.type)}</span><span class="muted">${esc(d.model_name || "")} · <span class="mono">${esc(d.ip || "")}</span> · v${esc(d.version || "?")}
+      ${d.uptime_s ? " · up " + fmtUp(d.uptime_s) : ""}${d.cpu != null ? ` · CPU ${d.cpu}%` : ""}${d.temp_c ? ` · ${d.temp_c}°C` : ""}${d.clients ? ` · ${d.clients} clients` : ""}</span>
+      ${d.upgradable ? `<span class="badge warn">update ${esc(d.upgrade_to || "")}</span>` : ""}<span class="grow"></span>
+      ${can("operator") ? `<button data-loc="${di}">${d.locating ? "Stop locating" : "Locate"}</button><button data-rst="${di}">Restart</button>` : ""}</div>
+    ${d.wan ? `<p class="muted">WAN ${esc(d.wan.ip || "")} ${d.wan.up === false ? "(down)" : ""}</p>` : ""}
+    ${d.ports.length ? `<div style="overflow-x:auto"><table><tr><th>#</th><th>Name</th><th>Status</th><th>Speed</th><th>In</th><th>Out</th><th>PoE</th><th></th></tr>
+      ${d.ports.map(p => `<tr><td>${p.idx}</td><td>${esc(p.name)}${p.uplink ? ` <span class="badge">uplink</span>` : ""}</td>
+        <td>${!p.enabled ? `<span class="badge">disabled</span>` : `<span class="badge ${p.up ? "ok" : ""}">${p.up ? "up" : "down"}</span>`}</td>
+        <td>${p.up ? fmtSpeed(p.speed) + (p.duplex === "half" ? " half" : "") : ""}</td><td>${p.up ? fmtBps(p.in_bps) : ""}</td><td>${p.up ? fmtBps(p.out_bps) : ""}</td>
+        <td>${p.poe ? (p.poe_w ? `<span class="badge ok">${p.poe_w.toFixed(1)} W</span>` : `<span class="badge">${esc(p.poe_mode || "off")}</span>`) : ""}</td>
+        <td style="white-space:nowrap">${can("operator") && d.raw_type === "usw" ? `${p.poe ? `<button data-uc="${di}:${p.idx}">PoE cycle</button>` : ""}
+          ${p.uplink ? "" : p.enabled ? `<button data-ud="${di}:${p.idx}">Disable</button>` : `<button data-ue="${di}:${p.idx}">Enable</button>`}` : ""}</td></tr>`).join("")}</table></div>` : ""}</div>`).join("")
+    || `<div class="panel"><p class="muted">No devices on this site.</p></div>`;
+  const dv = v => { const [a, b] = v.split(":"); return [devs[+a], +b]; };
+  T.querySelectorAll("[data-uc]").forEach(b => b.onclick = () => { const [d, p] = dv(b.dataset.uc); devAct(id, "poe_cycle", {mac: d.mac, port: p}, `Power-cycle whatever is on ${esc(d.name)} port ${p}?`); });
+  T.querySelectorAll("[data-ud]").forEach(b => b.onclick = async () => { const [d, p] = dv(b.dataset.ud); if (await devAct(id, "port_disable", {mac: d.mac, port: p}, `Disable ${esc(d.name)} port ${p}? Anything plugged into it loses its connection.`)) setTimeout(route, 4000); });
+  T.querySelectorAll("[data-ue]").forEach(b => b.onclick = async () => { const [d, p] = dv(b.dataset.ue); if (await devAct(id, "port_enable", {mac: d.mac, port: p})) setTimeout(route, 4000); });
+  T.querySelectorAll("[data-rst]").forEach(b => b.onclick = () => { const d = devs[+b.dataset.rst]; devAct(id, "restart", {mac: d.mac}, `Restart ${esc(d.name)}? It drops connections for a minute or two.`); });
+  T.querySelectorAll("[data-loc]").forEach(b => b.onclick = async () => { const d = devs[+b.dataset.loc]; if (await devAct(id, d.locating ? "unlocate" : "locate", {mac: d.mac})) setTimeout(route, 2000); });
 }
 
 // ------------------------------------------------------------------ discovery
@@ -963,11 +1191,11 @@ async function showScanResults(box, scanId, diagIp) {
         <td class="mono" style="font-size:12px;white-space:nowrap">${esc(r.mac || "")}</td>
         <td style="font-size:11px;max-width:260px">${r.ports.slice(0, 12).map(p => `<span class="badge" title="${esc((r.services || {})[p] || "")}">${p}</span>`).join(" ")}${r.ports.length > 12 ? ` +${r.ports.length - 12}` : ""}</td>
         <td>${w ? `<span class="badge ${SEVC[w.severity]}" title="${esc(w.text)}">${nf} ${esc(w.severity)}</span>` : ""}</td>
-        <td style="white-space:nowrap">${r.saved ? `<span class="badge ok">Saved</span>` : r.is_bmc && can("admin") ? `<button data-add="${i}">Add</button>` : ""}</td></tr>`; }).join("")}</table>
+        <td style="white-space:nowrap">${r.saved ? `<span class="badge ok">Saved</span>` : r.add_kind && can("admin") ? `<button data-add="${i}" title="Add as ${esc(KINDS[r.add_kind] || r.add_kind)}">Add${r.add_kind !== "bmc" ? " " + esc(KICON[r.add_kind] || "") : ""}</button>` : ""}</td></tr>`; }).join("")}</table>
       ${rows.length ? "" : `<p class="muted">Nothing matches.</p>`}`;
     $("#addrow").innerHTML = R.some(r => r.is_bmc && !r.saved) && can("admin") ? `<div class="row" style="margin-top:12px"><button id="addsel">Add ticked BMCs with one login…</button></div>` : "";
     $("#rt").querySelectorAll("[data-row]").forEach(tr => tr.onclick = e => { if (e.target.closest("button,input")) return; hostModal(R[+tr.dataset.row], diagIp); });
-    $("#rt").querySelectorAll("[data-add]").forEach(b => b.onclick = () => { const r = R[+b.dataset.add]; openAddServer({host: r.ip, name: r.name || r.service_tag || r.ip, group_name: r.kind === "CMC" ? "Chassis" : ""}); });
+    $("#rt").querySelectorAll("[data-add]").forEach(b => b.onclick = () => openAddServer(addPrefill(R[+b.dataset.add])));
     const as = $("#addsel"); if (as) as.onclick = () => bulkAdd([...$("#rt").querySelectorAll("[data-pick]:checked")].map(c => R[+c.dataset.pick]));
   };
   $("#sq").oninput = e => { f.q = e.target.value; clearTimeout(window._fq); window._fq = setTimeout(draw, 200); };
@@ -977,6 +1205,13 @@ async function showScanResults(box, scanId, diagIp) {
   draw();
 }
 
+function addPrefill(r) {
+  const k = r.add_kind || "bmc";
+  return {host: r.ip, name: r.name || r.service_tag || r.ip, kind: k, group_name: r.kind === "CMC" ? "Chassis" : "",
+    port: k === "unifi" && r.ports.includes(8443) && !r.ports.includes(443) ? 8443 : 443,
+    username: k === "amt" ? "admin" : "", settings: k === "amt" ? {amt_tls: !!(r.amt || {}).tls} : {},
+    ssh_port: 22};
+}
 function hostModal(r, diagIp) {
   const kv = (k, v) => v == null || v === "" || (Array.isArray(v) && !v.length) ? "" : `<tr><td class="muted" style="width:170px">${esc(k)}</td><td>${esc(Array.isArray(v) ? v.join(", ") : v)}</td></tr>`;
   const t = r.tls || {}, w = r.web || {}, sm = r.smb || {}, sn = r.snmp || {}, up = r.upnp || {}, md = r.mdns || {}, ic = r.ipmi_caps || {};
@@ -996,10 +1231,11 @@ function hostModal(r, diagIp) {
     ${Object.keys(sn).length ? `<h3>SNMP</h3><table>${kv("Description", sn.descr)}${kv("Name", sn.name)}${kv("Location", sn.location)}${kv("Contact", sn.contact)}${kv("Uptime", sn.uptime)}${kv("Object ID", sn.object_id)}${kv("Community", sn.community)}</table>` : ""}
     ${Object.keys(up).length ? `<h3>UPnP</h3><table>${kv("Name", up.friendly_name)}${kv("Manufacturer", up.manufacturer)}${kv("Model", [up.model, up.model_number].filter(Boolean).join(" "))}${kv("Serial", up.serial)}${kv("Device type", up.device_type)}</table>` : ""}
     ${Object.keys(ic).length ? `<h3>IPMI</h3><table>${kv("Version", ic.ipmi2 ? "2.0" : "1.5")}${kv("Authentication", ic.auth)}${kv("Anonymous login", ic.anonymous ? "ENABLED" : "off")}${kv("Null usernames", ic.null_user ? "allowed" : "no")}</table>` : ""}
-    <div class="row" style="justify-content:flex-end;margin-top:14px">${r.is_bmc && !r.saved && can("admin") ? `<button class="primary" data-add>Add to Hub</button>` : ""}<button data-diag>Diagnose</button></div>`);
+    ${r.amt ? `<h3>Intel vPro</h3><table>${kv("AMT version", r.amt.version)}${kv("TLS", r.amt.tls ? "yes (16993)" : "no (16992)")}</table>` : ""}
+    <div class="row" style="justify-content:flex-end;margin-top:14px">${r.add_kind && !r.saved && can("admin") ? `<button class="primary" data-add>Add as ${esc(KICON[r.add_kind] || "server")}</button>` : ""}<button data-diag>Diagnose</button></div>`);
   $("[data-x]", m).onclick = () => m.remove();
   $("[data-diag]", m).onclick = () => { m.remove(); diagIp(r.ip); };
-  const ad = $("[data-add]", m); if (ad) ad.onclick = () => { m.remove(); openAddServer({host: r.ip, name: r.name || r.service_tag || r.ip}); };
+  const ad = $("[data-add]", m); if (ad) ad.onclick = () => { m.remove(); openAddServer(addPrefill(r)); };
 }
 
 async function renderScanHistory(box) {

@@ -261,7 +261,7 @@ async def _redfish_root(client, ip):
     return None
 
 
-TLS_PORTS = (443, 8443, 4443, 9443, 7443, 10443, 8006, 5001, 8843, 2083, 636, 993, 995, 465, 5986, 6443, 17990)
+TLS_PORTS = (443, 8443, 4443, 9443, 7443, 10443, 8006, 5001, 8843, 2083, 636, 993, 995, 465, 5986, 6443, 17990, 16993)
 WEB_PORTS = (443, 80, 8443, 8080, 8000, 8006, 8081, 8888, 9443, 5000, 5001, 8123, 8096, 9000, 10000, 81, 8880)
 PRIVATE = {"192.168.0.0/16": "192.168.x.x", "172.16.0.0/12": "172.16-31.x.x", "10.0.0.0/8": "10.x.x.x"}
 CANCEL = {"flag": False}
@@ -317,6 +317,10 @@ def classify(h):
         h["service_tag"] = cert["cn"].split("-", 1)[1].upper()
     if kind:
         typ = {"CMC": "Dell chassis controller (CMC)"}.get(kind) or f"{manu or 'Server'} {product or 'BMC'}".strip()
+
+    if not kind and h.get("amt"):
+        kind, manu, product = "AMT", None, f"Intel vPro (AMT {h['amt'].get('version') or ''})".strip()
+        typ = product
 
     # --- operating system hints
     if smb.get("os"):
@@ -395,10 +399,30 @@ def classify(h):
     if kind is None and snmp.get("descr") and re.search(r"switch|router|ios|junos|routeros|edgeswitch", snmp["descr"], re.I):
         typ = typ or "Network device"
 
+    # what the Hub can add it as
+    tl_all = " ".join(str(x) for x in (typ, title, snmp.get("descr"), upnp.get("model"))).lower()
+    if kind in ("BMC", "CMC"):
+        add = "bmc"
+    elif kind == "AMT":
+        add = "amt"
+    elif re.search(r"unifi os|unifi network", title.lower()) or (8443 in ports and "unifi" in tl_all and "UniFi" in (typ or "")):
+        add = "unifi"
+    elif snmp and re.search(r"switch|catalyst|c29\d\d|c3[5-8]\d\d|c9[2-5]00|cbs\d{3}|procurve|aruba|edgeswitch|usw|gs\d{3}|"
+                            r"sg\d{3}|ex\d{4}|powerconnect|nexus|comware|icx\d|dgs-|t1600|crs\d", tl_all):
+        add = "switch"
+    elif re.search(r"router|routeros|mikrotik|firewall|pfsense|opnsense|fortigate|sonicwall|edgerouter|udm|gateway|juniper srx|isr", tl_all) \
+            or (snmp and "ios" in (snmp.get("descr") or "").lower()):
+        add = "router"
+    elif snmp:
+        add = "switch" if (23 in ports or 22 in ports) else None
+    else:
+        add = None
+    h["add_kind"] = add
+
     corg = cert.get("org") or ""
     manu = manu or upnp.get("manufacturer") or (corg if corg and corg.lower() not in ("unspecified", "none", "default company ltd", "internet widgits pty ltd") else None) \
         or (oui if oui and oui != "Private/random MAC" else None)
-    h.update(kind=kind, manufacturer=manu, product=product, type=typ, os=os_, is_bmc=kind is not None)
+    h.update(kind=kind, manufacturer=manu, product=product, type=typ, os=os_, is_bmc=kind in ("BMC", "CMC"))
     h["name"] = (h.get("netbios") or smb.get("netbios_name") or snmp.get("name") or upnp.get("friendly_name")
                  or (mdns.get("names") or [None])[0] or (h["hostname"].split(".")[0] if h.get("hostname") else None))
     if h["name"] and h["name"].endswith(".local"):
@@ -487,6 +511,17 @@ async def _web_info(client, ip, port, tls):
                 "hsts": "strict-transport-security" in r.headers, "body": txt[:20000]}
     except Exception as e:
         return {"url": url, "error": describe(e)}
+
+
+async def _amt_probe(client, ip, port):
+    """Intel AMT answers on 16992/16993 with 'Server: Intel(R) Active Management Technology x.y.z'."""
+    from .amt import detect_header
+    try:
+        r = await client.get(f"{'https' if port == 16993 else 'http'}://{ip}:{port}/", timeout=4)
+        v = detect_header(r.headers.get("server"))
+        return {"version": v, "tls": port == 16993} if v else None
+    except Exception:
+        return None
 
 
 async def _redfish(client, ip):
@@ -716,6 +751,8 @@ async def scan(opts: dict, user=None):
                         jobs["tls"] = _cert(ip, tls_port)
                     if web_port:
                         jobs["web"] = _web_info(client, ip, web_port, web_port in TLS_PORTS or web_port in (443, 8443))
+                    if 16992 in ports or 16993 in ports:
+                        jobs["amt"] = _amt_probe(client, ip, 16992 if 16992 in ports else 16993)
                     if deep_probes:
                         if 445 in ports:
                             jobs["smb"] = probes.smb_info(ip)
@@ -729,6 +766,7 @@ async def scan(opts: dict, user=None):
                     h["hostname"] = got.get("dns")
                     h["redfish"], h["tls"], h["web"], h["smb"], h["upnp"] = (got.get("redfish"), got.get("tls"), got.get("web"),
                                                                              got.get("smb"), got.get("upnp"))
+                    h["amt"] = got.get("amt")
                     h["banners"] = {k.split(":")[1]: v for k, v in got.items() if k.startswith("banner:") and v}
                     sn = snmp_p.replies.get(ip)
                     if sn:

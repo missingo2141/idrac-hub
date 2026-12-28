@@ -8,3 +8,4 @@ psutil>=5.9
 netaddr>=1.2
 argon2-cffi>=23.1
 segno>=1.6
+pysnmp>=7.1,<8      # switch/router monitoring (SNMP v1/v2c/v3)

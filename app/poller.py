@@ -170,7 +170,43 @@ async def fetch_summary(row):
         raise e
 
 
+async def device_summary(row):
+    from . import amt, devices, netdev, unifi
+    k = devices.kind(row)
+    if k in ("switch", "router"):
+        return await asyncio.wait_for(netdev.summary(row, k), 60)
+    if k == "unifi":
+        return await asyncio.wait_for(unifi.summary(row), 60)
+    if k == "amt":
+        return await asyncio.wait_for(amt.summary(row), 60)
+    raise ValueError(f"unknown device kind {k}")
+
+
+async def poll_device(row):
+    sid = row["id"]
+    prev = status.get(sid, {})
+    try:
+        d = await device_summary(row)
+        issues = d.get("issues", [])
+        rank = {"Critical": 0, "Warning": 1}
+        issues.sort(key=lambda i: rank.get(i["severity"], 2))
+        temp = max((t["c"] for t in d.get("temps") or [] if t.get("c") is not None), default=None)
+        status[sid] = {"id": sid, "ok": True, "error": None, "updated": time.time(), "data": d, "issues": issues,
+                       "cpu_temp": temp, "inlet": None, "fan_policy_state": None}
+        h = history.setdefault(sid, deque(maxlen=240))
+        h.append({"t": int(time.time()), "cpu": temp, "bps": d.get("throughput_bps") or
+                  (((d.get("wan") or {}).get("rx_bps") or 0) + ((d.get("wan") or {}).get("tx_bps") or 0)) or None,
+                  "w": (d.get("power") or {}).get("watts")})
+    except Exception as e:
+        status[sid] = {"id": sid, "ok": False, "error": str(e) or e.__class__.__name__, "updated": time.time(),
+                       "data": prev.get("data"), "issues": [{"severity": "Critical", "text": f"Unreachable: {str(e) or e.__class__.__name__}"}],
+                       "cpu_temp": None, "inlet": None, "fan_policy_state": None}
+
+
 async def poll_one(row):
+    from . import devices
+    if devices.kind(row) != "bmc":
+        return await poll_device(row)
     sid = row["id"]
     prev = status.get(sid, {})
     try:
@@ -233,7 +269,7 @@ _inv_task = None
 async def _inventory_refresher():
     """Refresh one stale inventory at a time in the background (racadm hwinventory is slow)."""
     from . import inventory
-    for r in db.q("SELECT * FROM servers"):
+    for r in db.q("SELECT * FROM servers WHERE COALESCE(kind, 'bmc')='bmc'"):
         inv = inventory.cached(r["id"])
         if (not inv or time.time() - inv.get("collected", 0) > INVENTORY_EVERY) and status.get(r["id"], {}).get("ok"):
             try:

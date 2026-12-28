@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Terminal</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="/xterm/xterm.css">
+<style>
+html,body{margin:0;height:100%;background:#0b0d10;color:#d6dbe1;font:13px system-ui,sans-serif}
+#bar{display:flex;gap:8px;align-items:center;padding:6px 10px;background:#14181d;border-bottom:1px solid #222831}
+#bar b{font-weight:600} #st{color:#9aa4b2;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+button{background:#1d232b;color:#d6dbe1;border:1px solid #2b333d;border-radius:6px;padding:4px 10px;cursor:pointer}
+#term{position:absolute;top:38px;left:0;right:0;bottom:0;padding:4px}
+.err{color:#ff6b6b}
+</style></head><body>
+<div id="bar"><b id="title">Terminal</b><span id="st">Starting…</span>
+  <button id="reconnect" hidden>Reconnect</button><button id="paste">Paste</button></div>
+<div id="term"></div>
+<script src="/xterm/xterm.js"></script><script src="/xterm/addon-fit.js"></script>
+<script src="/static/terminal.js"></script>
+</body></html>

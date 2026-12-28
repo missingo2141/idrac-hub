@@ -1,8 +1,9 @@
 # BMC Hub (formerly iDRAC Hub)
 
 A self-hosted web app for managing many servers' management controllers from one screen: Dell iDRAC, HPE iLO,
-Lenovo XClarity, Supermicro, Fujitsu iRMC, Cisco CIMC and any other Redfish or IPMI BMC. It also includes a
-network scanner with exportable reports. The install folder and service keep the old `iDRACHub` names, so
+Lenovo XClarity, Supermicro, Fujitsu iRMC, Cisco CIMC and any other Redfish or IPMI BMC. It also covers Intel vPro (AMT)
+PCs, network switches and routers, and UniFi controllers, and has built-in SSH/Telnet terminals and a network scanner
+with exportable reports. The install folder and service keep the old `iDRACHub` names, so
 updates carry straight on.
 
 - **Dashboard** for every server: health, open issues, CPU and inlet temperatures, fan speeds, power draw and a temperature sparkline. Servers can be put in groups.
@@ -31,6 +32,8 @@ updates carry straight on.
   4. Virtual media mount and eject by URL.
 - **Command line**: a racadm terminal (over SSH), an ipmitool terminal and a Redfish API explorer where links are clickable.
 - **Logs**: the SEL and the Lifecycle log, with a filter. There's also a Hub activity/audit log.
+- **Switches, routers, UniFi and vPro PCs** (see *Network devices and vPro*): ports, traffic, PoE, VLANs, neighbours and MAC tables; port and PoE control; power control for vPro PCs.
+- **SSH and Telnet terminals in the page** for switches, routers and BMCs (admins only).
 
 ## Quick start: Windows Server (no Docker)
 
@@ -77,7 +80,7 @@ unzip idrac-hub.zip && cd idrac-hub
 docker compose up -d --build
 ```
 
-Open **https://<hub-ip>:9443**. The certificate is self-signed, so accept the warning. Set an admin password, then use **Discover** or **+ Add iDRAC**.
+Open **https://<hub-ip>:9443**. The certificate is self-signed, so accept the warning. Set an admin password, then use **Network scan** or **+ Add device**.
 
 Without Docker, on Debian, Ubuntu or a Proxmox LXC:
 ```bash
@@ -100,6 +103,30 @@ Everything lives in `./data` (`C:\iDRACHub\data` on Windows): the database, `sec
 
 When adding a server, **Advanced** lets you force Redfish or IPMI. "Automatic" tries Redfish first, falls back to IPMI, and re-checks Redfish every 10 minutes.
 
+## Network devices and vPro
+
+Use **+ Add device** and pick a type. The scanner also offers the right type on its **Add** button.
+
+| Type | How the Hub talks to it | What you get |
+|---|---|---|
+| **Switch** (Cisco, HPE/Aruba, Dell, Juniper, Netgear, TP-Link, MikroTik, Ubiquiti EdgeSwitch, anything with SNMP) | SNMP v1/v2c/v3 | Every port's status, speed, description, live in/out traffic and errors; PoE status and watts with the PSE budget; VLANs; LLDP neighbours; the MAC address table; CPU, memory and temperatures. **Disable/enable ports** and **PoE on/off/power-cycle** when a write community (or a v3 user with write access) is set. |
+| **Router / firewall** | SNMP | Interfaces and traffic, IP addresses, the routing table, ARP, uptime, CPU/memory. Basic viewing, plus SSH/Telnet. |
+| **UniFi controller** (UDM / Cloud Key / UniFi OS, or the classic Network app) | The controller's local API | Every UniFi device with status, firmware updates, clients and WAN; switch ports with PoE. **PoE power-cycle, port disable/enable, restart, locate.** Use a *local* admin account, not a Ubiquiti cloud login. |
+| **Intel vPro PC** (AMT) | WS-Management on 16992 (or TLS on 16993) | Power state, model, serial, BIOS, CPU, memory, AMT network settings, the AMT event log. **Power on, graceful shutdown/restart (needs Intel LMS in the OS), power off, reset, power cycle.** Works whether the PC is on or off. |
+
+- **Finding vPro PCs:** the scanner checks ports 16992–16995 and reads the AMT version from the login challenge, without logging in. AMT has to be provisioned (enabled in MEBx or by Intel EMA) before it answers. For the remote screen use the AMT web UI, MeshCommander or Intel EMA; the Hub doesn't relay AMT KVM.
+- **Permissions:** viewers can look. Operators can power-cycle PoE, restart UniFi devices and control vPro power. **Disabling a port or turning PoE off** asks for your password and 2FA again, because it can cut off a link (including the one the Hub uses). Adding or editing devices is admin only.
+- **Secrets:** SNMP communities, SNMPv3 keys and device passwords are encrypted at rest like BMC passwords, and never sent back to the browser.
+
+## Built-in terminal (SSH / Telnet)
+
+Every switch, router and BMC has a **Terminal** tab: a full terminal window (xterm.js) in the browser, with the Hub making the SSH or Telnet connection. The Hub's saved login is used for SSH unless you type another.
+
+- Admins only. Each session asks you to confirm your password and 2FA code, and uses a single-use ticket valid for 60 seconds.
+- The SSH host key fingerprint (SHA256) is shown when you connect.
+- Session start, end, user and target are recorded in Activity. Keystrokes are not recorded.
+- **Telnet is unencrypted.** The page warns you. Use SSH wherever the device supports it.
+
 ## Network scanner
 
 - **What to scan**: tick the Hub's own networks, type ranges (`10.0.0.0/24`, `10.0.0.10-60`, single IPs), add exclusions, or tick a whole **private range**. Private ranges are swept in two stages: first find which /24 networks answer at a gateway address (`.1` / `.254`) or appear in the ARP table, then scan only those. Rough times: 192.168.x.x about 15 s, 172.16–31.x.x about 1 min, 10.x.x.x 10–15 min.
@@ -112,7 +139,8 @@ When adding a server, **Advanced** lets you force Redfish or IPMI. "Automatic" t
   - SNMP description, name and location (with the community strings you give);
   - UPnP model, manufacturer and serial; mDNS names and services; NetBIOS;
   - reverse DNS, MAC and manufacturer;
-  - IPMI version and anonymous-login status; Redfish vendor for any BMC.
+  - IPMI version and anonymous-login status; Redfish vendor for any BMC;
+  - Intel AMT (vPro) version, and whether a device looks like a switch, router or UniFi controller.
 - **Findings**: Telnet/FTP/rsh open, readable SNMP, IPMI anonymous login, unauthenticated databases and Docker API, SMBv1-only, expired or weak certificates, BMC web pages on plain HTTP, and more, each graded high, medium, low or info.
 - **History & reports**: the last 100 scans are kept. Each exports as a self-contained **HTML report** (opens anywhere, prints cleanly), **CSV** (one row per device) or **JSON** (everything). **Compare** any two scans to see new, missing and changed devices.
 - Scan only networks you're responsible for.
@@ -147,8 +175,8 @@ The Hub holds admin logins for every server, so its own sign-in is deliberately 
 
 - **Accounts and roles**:
   - viewer: read-only;
-  - operator: power, console, fans, scans;
-  - admin: users, servers, settings, raw racadm/IPMI/SSH and Redfish writes.
+  - operator: power, console, fans, scans, PoE power-cycles;
+  - admin: users, devices, settings, terminals, raw racadm/IPMI/SSH and Redfish writes.
 - **Passwords**: Argon2id hashing, 12+ characters, common passwords refused.
 - **2FA is mandatory** for every account: authenticator app (TOTP), with codes that can't be reused, plus 10 single-use recovery codes (stored hashed). New users get a temporary password and enrol at first sign-in.
 - **Brute force**: 5 wrong attempts lock an account for 15 min, doubling each time up to a day. 15 failures from one address block that address. Unknown usernames behave identically, so accounts can't be probed.
@@ -183,6 +211,9 @@ cd C:\iDRACHub
 
 ## Testing without hardware
 
+`mock/mock_snmp.py <ip>` (a 10-port PoE switch over SNMP), `mock/mock_cli.py <ip>` (switch CLI over SSH and Telnet),
+`mock/mock_unifi.py <ip>` (a UniFi OS controller) and `mock/mock_amt.py <ip>` (a vPro PC) imitate the network devices.
+
 `mock/mock_vendor.py hpe|lenovo|supermicro|openbmc <ip>` imitates those vendors' BMCs (Redfish layout, log locations, LED and reset quirks).
 `mock/mock_idrac8.py` is an iDRAC8-style front with the legacy web API and the HTML5 viewer. `mock/mock_idrac.py` is a fake iDRAC9 Redfish service:
 ```bash
@@ -210,8 +241,13 @@ app/discovery.py   network scanner (stages, classification, findings, history)
 app/probes.py      banner / TLS / SMB / SNMP / mDNS / UPnP / IPMI probes
 app/reports.py     HTML / CSV / JSON scan reports
 app/poller.py      background polling, issue detection, fan-policy engine
+app/devices.py     device types (BMC, vPro, switch, router, UniFi) and their settings/secrets
+app/snmp.py        SNMP v1/v2c/v3 client; netdev.py = switch/router views and port/PoE control
+app/unifi.py       UniFi controller API; amt.py = Intel AMT over WS-Management
+app/terminal.py    SSH / Telnet bridge for the in-page terminal
 static/            web UI (no build step); console.html = noVNC viewer
 vendor/novnc       noVNC 1.5.0 (MPL-2.0)
+vendor/xterm       xterm.js 6.0.0 + fit addon (MIT)
 ```
 
 ## Forgot the Hub password?

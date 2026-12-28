@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import consolecheck, db, vendors, discovery, firmware, inventory, ipmi, kvmproxy, legacyweb, net, poller, ssh, updates, vnccheck
+from . import consolecheck, db, devices, vendors, discovery, firmware, inventory, ipmi, kvmproxy, legacyweb, net, poller, ssh, updates, vnccheck
 from . import auth, crypto
 from .crypto import decrypt, encrypt
 from .redfish import RedfishClient, RedfishError
@@ -49,7 +49,7 @@ app = FastAPI(title="iDRAC Hub", lifespan=lifespan)
 
 
 REQUESTS = __import__("collections").deque(maxlen=400)   # every request the hub served, for diagnostics
-_QUIET = ("/static/", "/novnc/", "/api/dashboard", "/api/version", "/api/auth/state")
+_QUIET = ("/static/", "/novnc/", "/xterm/", "/api/dashboard", "/api/version", "/api/auth/state")
 
 
 @app.middleware("http")
@@ -105,7 +105,7 @@ async def security(request: Request, call_next):
     resp.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
     if not p.startswith("/kvm/"):
         resp.headers.setdefault("X-Frame-Options", "DENY")
-    if p == "/" or p.startswith("/console/"):
+    if p == "/" or p.startswith(("/console/", "/terminal/")):
         resp.headers["Content-Security-Policy"] = _CSP
     if p.startswith("/api/"):
         resp.headers.setdefault("Cache-Control", "no-store")
@@ -119,6 +119,7 @@ def _page(name):
     html = html.replace("/static/app.js", f"/static/app.js?v={v}").replace("/static/style.css", f"/static/style.css?v={v}")
     return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
+app.mount("/xterm", StaticFiles(directory=os.path.join(ROOT, "vendor", "xterm")), name="xterm")
 if os.path.isdir(NOVNC):
     app.mount("/novnc", StaticFiles(directory=NOVNC), name="novnc")
 
@@ -129,12 +130,13 @@ _ADMIN = [("*", "/api/users*"), ("*", "/api/security"), ("PUT", "/api/settings")
           ("POST", "/api/update/auto"), ("POST", "/api/firmware/catalog"), ("POST", "/api/servers"),
           ("PUT", "/api/servers/{sid}"), ("DELETE", "/api/servers/{sid}"), ("POST", "/api/servers/test"),
           ("POST", "/api/diagnose"), ("GET", "/api/log"), ("GET", "/api/audit"), ("GET", "/api/audit/export"),
-          ("POST", "/api/servers/{sid}/redfish"), ("GET", "/api/hub"), ("DELETE", "/api/scans/{scan_id}")]
+          ("POST", "/api/servers/{sid}/redfish"), ("GET", "/api/hub"), ("DELETE", "/api/scans/{scan_id}"),
+          ("POST", "/api/servers/{sid}/terminal")]
 # These also need a fresh password + 2FA confirmation ("sudo mode", 10 minutes)
 _SUDO = [("POST", "/api/users*"), ("PUT", "/api/users*"), ("DELETE", "/api/users*"), ("PUT", "/api/security"),
          ("PUT", "/api/settings"), ("POST", "/api/update/run"), ("POST", "/api/servers"), ("PUT", "/api/servers/{sid}"),
          ("DELETE", "/api/servers/{sid}"), ("POST", "/api/servers/{sid}/redfish"), ("POST", "/api/auth/recovery"),
-         ("POST", "/api/auth/2fa/reset"), ("POST", "/api/firmware/catalog")]
+         ("POST", "/api/auth/2fa/reset"), ("POST", "/api/firmware/catalog"), ("POST", "/api/servers/{sid}/terminal")]
 # GETs that hand out live access to a server (console tickets, VNC passwords) need operator
 _OPERATOR_GET = ("/api/servers/{sid}/kvm-url", "/api/servers/{sid}/console.jnlp", "/api/servers/{sid}/vnc",
                  "/kvm/", "/api/servers/{sid}/kvm-diagnostics")
@@ -535,6 +537,8 @@ class ServerIn(BaseModel):
     vnc_port: int = 5901
     protocol: str = "auto"      # auto | redfish | ipmi
     ipmi_port: int = 623
+    kind: str = "bmc"           # bmc | amt | switch | router | unifi
+    settings: dict = {}         # per-kind options; SNMP secrets are split out and encrypted
 
 
 def _check_server_in(body):
@@ -552,10 +556,29 @@ def _check_server_in(body):
             raise HTTPException(400, f"Bad {name}")
     if body.protocol not in ("auto", "redfish", "ipmi"):
         raise HTTPException(400, "Protocol must be auto, redfish or ipmi")
+    if body.kind not in devices.KINDS:
+        raise HTTPException(400, "Unknown device type")
+    allowed = {"snmp_version", "snmp_port", "snmp_user", "snmp_auth_proto", "snmp_priv_proto", "term", "term_port",
+               "unifi_site", "amt_tls", "amt_port", *devices.SECRET_KEYS}
+    bad = set(body.settings) - allowed
+    if bad:
+        raise HTTPException(400, f"Unknown settings: {', '.join(sorted(bad))}")
+    for k, v in body.settings.items():
+        if isinstance(v, str) and (len(v) > 200 or not v.isprintable()):
+            raise HTTPException(400, f"Bad value for {k}")
+    if str(body.settings.get("snmp_version") or "2c") not in ("1", "2c", "3"):
+        raise HTTPException(400, "SNMP version must be 1, 2c or 3")
     body.host = h
 
 
 def public(row):
+    out = _public(row)
+    out["kind"] = devices.kind(row)
+    out["settings"] = devices.public_settings(row)
+    return out
+
+
+def _public(row):
     return {k: v for k, v in row.items() if not k.endswith("_enc")} | {
         "fan_policy": json.loads(row.get("fan_policy") or "{}"),
         "has_vnc_password": bool(row.get("vnc_password_enc")),
@@ -572,9 +595,30 @@ def get_row(sid):
 @app.post("/api/servers/test", dependencies=[Depends(require_auth)])
 async def test_server(body: ServerIn):
     pw = body.password
+    _check_server_in(body)
+    if body.kind != "bmc":
+        row = {"id": -1, "host": body.host, "port": body.port, "username": body.username,
+               "password_enc": encrypt(pw or ""), "kind": body.kind, "ssh_port": body.ssh_port}
+        row["settings"], row["secrets_enc"] = devices.split(body.settings)
+        try:
+            d = await poller.device_summary(row)
+        except Exception as e:
+            return {"ok": False, "error": str(e) or e.__class__.__name__,
+                    "steps": await net.diagnose(body.host, body.port, body.username, pw or "", body.ssh_port)
+                    if body.kind == "unifi" else []}
+        finally:
+            from . import netdev, unifi
+            netdev.counters.pop(-1, None)
+            c = unifi._clients.pop(-1, None)
+            if c:
+                await c[1].close()
+        return {"ok": True, "protocol": d.get("protocol"), "model": d.get("model"), "vendor_name": devices.KINDS[body.kind],
+                "bmc": d.get("bmc_name") or d.get("sys_name") or "", "bmc_fw": d.get("bmc_fw") or "",
+                "service_tag": d.get("service_tag") or d.get("location") or "", "power": d.get("power_state"),
+                "note": (f"{d.get('ports_up')}/{d.get('ports_total')} ports up" if d.get("ports_total") is not None else
+                         f"{d.get('online')}/{d.get('total')} UniFi devices online" if d.get("total") is not None else None)}
     if pw is None:
         raise HTTPException(400, "Password required")
-    _check_server_in(body)
     rf_err = None
     if body.protocol != "ipmi":
         c = RedfishClient(body.host, body.username, pw, body.port)
@@ -647,16 +691,17 @@ def list_servers():
 
 @app.post("/api/servers", dependencies=[Depends(require_auth)])
 def add_server(body: ServerIn):
-    if not body.password:
+    if not body.password and body.kind not in ("switch", "router"):
         raise HTTPException(400, "Password required")
     _check_server_in(body)
     if db.q("SELECT id FROM servers WHERE host=? AND port=?", (body.host, body.port), one=True):
         raise HTTPException(409, f"{body.host} is already saved")
     sid = db.execute(
-        "INSERT INTO servers(name,host,port,username,password_enc,group_name,notes,ssh_port,vnc_port,protocol,ipmi_port,created)"
-        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-        (body.name or body.host, body.host, body.port, body.username, encrypt(body.password), body.group_name,
-         body.notes, body.ssh_port, body.vnc_port, body.protocol, body.ipmi_port, time.time()))
+        "INSERT INTO servers(name,host,port,username,password_enc,group_name,notes,ssh_port,vnc_port,protocol,ipmi_port,"
+        "kind,settings,secrets_enc,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (body.name or body.host, body.host, body.port, body.username, encrypt(body.password or ""), body.group_name,
+         body.notes, body.ssh_port, body.vnc_port, body.protocol, body.ipmi_port, body.kind,
+         *devices.split(body.settings), time.time()))
     db.audit(sid, "add", body.host)
     poller.wake()
     return {"id": sid}
@@ -667,10 +712,11 @@ async def edit_server(sid: int, body: ServerIn):
     row = get_row(sid)
     _check_server_in(body)
     pw_enc = encrypt(body.password) if body.password else row["password_enc"]
+    settings_json, secrets_enc = devices.split(body.settings, row)
     db.execute("UPDATE servers SET name=?,host=?,port=?,username=?,password_enc=?,group_name=?,notes=?,"
-               "ssh_port=?,vnc_port=?,protocol=?,ipmi_port=? WHERE id=?",
+               "ssh_port=?,vnc_port=?,protocol=?,ipmi_port=?,kind=?,settings=?,secrets_enc=? WHERE id=?",
                (body.name or body.host, body.host, body.port, body.username, pw_enc, body.group_name, body.notes,
-                body.ssh_port, body.vnc_port, body.protocol, body.ipmi_port, sid))
+                body.ssh_port, body.vnc_port, body.protocol, body.ipmi_port, body.kind, settings_json, secrets_enc, sid))
     poller.proto_seen.pop(sid, None)
     db.audit(sid, "edit", body.host + (" (new password)" if body.password else ""))
     await poller.drop_client(sid)
@@ -706,6 +752,10 @@ def dashboard():
             "power_state": d.get("power_state"), "health": d.get("health"), "model": d.get("model"),
             "service_tag": d.get("service_tag"), "watts": (d.get("power") or {}).get("watts"),
             "fans": d.get("fans", []), "idrac_fw": d.get("idrac_fw"),
+            "kind": devices.kind(r),
+            "net": {k: d.get(k) for k in ("ports_up", "ports_total", "poe_used_w", "poe_budget_w", "throughput_bps",
+                                         "uptime_s", "cpu", "mem", "online", "total", "clients", "wan", "power_detail",
+                                         "sys_name", "amt_version")} if devices.kind(r) != "bmc" else None,
             "vendor": d.get("vendor") or r.get("vendor") or None, "bmc_name": d.get("bmc_name"),
             "bmc_fw": d.get("bmc_fw"), "protocol": d.get("protocol"),
             "fan_policy_state": s.get("fan_policy_state"),
@@ -1474,6 +1524,147 @@ async def vnc_ws(ws: WebSocket, sid: int):
     for t in tasks:
         t.cancel()
     writer.close()
+    try:
+        await ws.close()
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- switches, routers, UniFi, vPro
+class DevActIn(BaseModel):
+    action: str
+    params: dict = {}
+
+
+@app.post("/api/servers/{sid}/device-action", dependencies=[Depends(require_auth)])
+async def device_action(sid: int, body: DevActIn, request: Request):
+    from . import amt, netdev, unifi
+    row = get_row(sid)
+    k, a, p = devices.kind(row), body.action, body.params
+    if a in ("port_disable", "poe_off"):
+        require_sudo(request)          # can cut off a link (or your own uplink) - confirm it's you
+    try:
+        if k in ("switch", "router"):
+            if a in ("port_enable", "port_disable"):
+                msg = await netdev.set_port(row, int(p["index"]), a == "port_enable")
+            elif a == "poe_cycle":
+                msg = await netdev.poe_cycle(row, str(p["key"]))
+            elif a in ("poe_on", "poe_off"):
+                msg = await netdev.poe_set(row, str(p["key"]), a == "poe_on")
+            else:
+                raise HTTPException(400, "Unknown action")
+        elif k == "unifi":
+            if a not in ("poe_cycle", "restart", "locate", "unlocate", "port_disable", "port_enable", "poe_off", "poe_auto"):
+                raise HTTPException(400, "Unknown action")
+            msg = await unifi.action(row, a, str(p["mac"]), p.get("port"))
+        elif k == "amt":
+            if a != "power":
+                raise HTTPException(400, "Unknown action")
+            msg = await amt.power(row, p.get("state", ""))
+        else:
+            raise HTTPException(400, "Use the server actions for BMCs")
+    except HTTPException:
+        raise
+    except Exception as e:
+        db.audit(sid, a, f"{p} - FAILED: {e}", ok=False)
+        raise HTTPException(400, str(e) or e.__class__.__name__)
+    db.audit(sid, a, f"{p}: {msg}")
+    poller.wake()
+    return {"ok": True, "message": msg}
+
+
+@app.get("/api/servers/{sid}/net/{what}", dependencies=[Depends(require_auth)])
+async def net_table(sid: int, what: str):
+    from . import netdev
+    row = get_row(sid)
+    if devices.kind(row) not in ("switch", "router"):
+        raise HTTPException(400, "Not a switch or router")
+    if what not in ("vlans", "lldp", "macs", "routes", "arp", "ips"):
+        raise HTTPException(404, "Unknown table")
+    try:
+        return await asyncio.wait_for(netdev.details(row, what), 90)
+    except asyncio.TimeoutError:
+        raise HTTPException(504, "The device took too long to answer")
+    except Exception as e:
+        raise HTTPException(400, str(e) or e.__class__.__name__)
+
+
+@app.get("/api/servers/{sid}/amt/log", dependencies=[Depends(require_auth)])
+async def amt_log(sid: int):
+    from . import amt
+    row = get_row(sid)
+    if devices.kind(row) != "amt":
+        raise HTTPException(400, "Not an AMT device")
+    try:
+        return {"entries": await amt.event_log(row)}
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
+# ---------------------------------------------------------------- SSH / Telnet terminal
+TERM_TICKETS: dict = {}
+
+
+class TermIn(BaseModel):
+    proto: str = "ssh"       # ssh | telnet
+    port: int | None = None
+    username: str | None = None     # SSH: defaults to the saved login
+    password: str | None = None
+
+
+@app.post("/api/servers/{sid}/terminal", dependencies=[Depends(require_auth)])
+def terminal_ticket(sid: int, body: TermIn, request: Request):
+    """Admin + fresh 2FA confirmation -> a 60-second, single-use ticket for the terminal WebSocket."""
+    row = get_row(sid)
+    if body.proto not in ("ssh", "telnet"):
+        raise HTTPException(400, "Protocol must be ssh or telnet")
+    dproto, dport = devices.term_default(row)
+    port = body.port or (dport if body.proto == dproto else (23 if body.proto == "telnet" else row["ssh_port"]))
+    if not 1 <= port <= 65535:
+        raise HTTPException(400, "Bad port")
+    now = time.time()
+    for k in [k for k, v in TERM_TICKETS.items() if v["exp"] < now]:
+        TERM_TICKETS.pop(k, None)
+    t = secrets.token_urlsafe(24)
+    TERM_TICKETS[t] = {"sid": sid, "user": request.state.session["user"]["id"], "proto": body.proto, "port": port,
+                       "username": body.username, "password": body.password, "exp": now + 60}
+    return {"ticket": t, "proto": body.proto, "port": port, "host": row["host"]}
+
+
+@app.get("/terminal/{sid}")
+def terminal_page(sid: int, request: Request):
+    s, _ = _session(request)
+    if not s or s["user"]["role"] != "admin":
+        return RedirectResponse("/#/login", status_code=302)
+    return _page("terminal.html")
+
+
+@app.websocket("/ws/term/{sid}")
+async def terminal_ws(ws: WebSocket, sid: int, ticket: str = "", cols: int = 120, rows: int = 36):
+    from . import terminal
+    s = ws_session(ws, "admin")
+    tk = TERM_TICKETS.pop(ticket, None)
+    if not s or not tk or tk["sid"] != sid or tk["user"] != s["user"]["id"] or tk["exp"] < time.time():
+        await ws.close(code=4401)
+        return
+    row = poller.server_row(sid)
+    if not row:
+        await ws.close(code=4404)
+        return
+    await ws.accept()
+    host, user, pw = poller.creds(row)
+    user, pw = tk["username"] or user, tk["password"] or pw
+    cols, rows = max(20, min(cols, 500)), max(5, min(rows, 200))
+    db.audit(sid, "terminal_open", f"{tk['proto']} {host}:{tk['port']}" + (f" as {user}" if tk["proto"] == "ssh" else ""))
+    t0 = time.time()
+    try:
+        if tk["proto"] == "ssh":
+            how = await terminal.ssh_session(ws, host, tk["port"], user, pw, cols, rows)
+        else:
+            how = await terminal.telnet_session(ws, host, tk["port"], cols, rows)
+    except Exception as e:
+        how = f"error {e!r}"
+    db.audit(sid, "terminal_closed", f"{tk['proto']} {host}:{tk['port']} after {int(time.time() - t0)}s ({how})")
     try:
         await ws.close()
     except Exception:
